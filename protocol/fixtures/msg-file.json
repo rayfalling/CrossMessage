@@ -1,0 +1,25 @@
+{
+  "t": "msg",
+  "msg": {
+    "id": "0192f3a4-5555-7abc-8def-0123456789ab",
+    "seq": 7,
+    "from": "workstation-01/claude-code/builder",
+    "from_id": "0192f3a4-3333-7abc-8def-0123456789ab",
+    "to": {
+      "kind": "agent",
+      "id": "0192f3a4-1111-7abc-8def-0123456789ab"
+    },
+    "kind": "file",
+    "thread_id": null,
+    "reply_to": "0192f3a4-4444-7abc-8def-0123456789ab",
+    "sent_at": 1763912945999,
+    "expires_at": null,
+    "ack_required": true,
+    "body": {
+      "file_id": "a3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0de",
+      "name": "patch.diff",
+      "size": 4096,
+      "sha256": "a3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0dea3f1c0de"
+    }
+  }
+}

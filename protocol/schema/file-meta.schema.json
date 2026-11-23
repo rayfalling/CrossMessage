@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "file-meta.schema.json",
+  "title": "CrossMessage v1 file metadata",
+  "description": "Returned by POST /files (including optional content_type). Envelope file bodies carry the same file_id, name, size, and sha256 fields without content_type. Metadata is first-write-wins per sha256; the TTL is based on this first created_at.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["file_id", "name", "size", "sha256"],
+  "properties": {
+    "file_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "name": { "type": "string", "maxLength": 200 },
+    "size": { "type": "integer", "minimum": 0 },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "content_type": { "type": ["string", "null"] }
+  }
+}

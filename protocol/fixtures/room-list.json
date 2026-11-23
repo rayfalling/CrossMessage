@@ -1,0 +1,9 @@
+{
+  "t": "room",
+  "action": "list",
+  "name": "build",
+  "members": [
+    "workstation-01/claude-code/builder",
+    "workstation-02/deepseek/reviewer"
+  ]
+}

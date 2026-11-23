@@ -1,0 +1,22 @@
+{
+  "t": "msg",
+  "msg": {
+    "id": "0192f3a4-4444-7abc-8def-0123456789ab",
+    "seq": 12,
+    "from": "workstation-01/claude-code/builder",
+    "from_id": "0192f3a4-3333-7abc-8def-0123456789ab",
+    "to": {
+      "kind": "room",
+      "name": "build"
+    },
+    "kind": "notice",
+    "thread_id": "build-77",
+    "reply_to": null,
+    "sent_at": 1763912945456,
+    "expires_at": null,
+    "ack_required": true,
+    "body": {
+      "text": "build #77 finished green"
+    }
+  }
+}

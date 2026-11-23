@@ -1,0 +1,30 @@
+# Rust
+/Hub/target/
+**/*.rs.bk
+
+# Runtime data (delivery state, audit/room history)
+/Hub/data/
+*.redb
+# Scope JSONL to data dirs only — protocol fixtures under protocol/ must stay tracked.
+/Hub/data/**/*.jsonl
+
+# Python (Claude adapter)
+__pycache__/
+.venv/
+*.pyc
+*.pyo
+
+# Node (DeepSeek Harness adapter)
+node_modules/
+/Agent/**/dist/
+
+# Secrets and local overrides
+.env
+.env.*
+*.local.toml
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

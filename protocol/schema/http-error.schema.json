@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "http-error.schema.json",
+  "title": "CrossMessage v1 HTTP error body",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["error"],
+  "properties": {
+    "error": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["code", "message"],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_frame",
+            "unauthorized",
+            "not_found",
+            "too_large",
+            "internal",
+            "rate_limited"
+          ],
+          "description": "HTTP error codes. not_found is HTTP-only."
+        },
+        "message": { "type": "string" }
+      }
+    }
+  }
+}

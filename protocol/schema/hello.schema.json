@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hello.schema.json",
+  "title": "CrossMessage v1 hello frame",
+  "description": "The first client frame. Always a JSON text frame, regardless of the codec that is eventually negotiated.",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["t", "protocol", "token", "agent"],
+  "properties": {
+    "t": { "const": "hello" },
+    "protocol": { "const": 1 },
+    "token": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Shared hub token. A missing, null, empty, or wrong token is reported as unauthorized before any protocol check."
+    },
+    "codecs": {
+      "description": "Codecs the client supports, in preference order. The hub picks the first supported entry. An omitted or empty array means JSON. null is not allowed. Duplicate entries are tolerated.",
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "agent": { "$ref": "#/$defs/agentInfo" }
+  },
+  "$defs": {
+    "agentComponent": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[^/\\\\\\s\\u0000-\\u001F\\u007F-\\u009F\\u00AD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890-\\u0891\\u08E2\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\uFFF9-\\uFFFB]{1,64}$",
+      "description": "1..=64 Unicode scalar values; no '/', backslash, White_Space, Cc, or Cf. The pattern covers BMP Cf; the Hub also rejects supplementary-plane Cf (U+110BD, U+110CD, U+13430–1343F, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0001, U+E0020–E007F)."
+    },
+    "agentInfo": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["machine", "harness", "name"],
+      "properties": {
+        "machine": { "$ref": "#/$defs/agentComponent" },
+        "harness": { "$ref": "#/$defs/agentComponent" },
+        "name": { "$ref": "#/$defs/agentComponent" },
+        "cwd": { "type": ["string", "null"], "maxLength": 1024 },
+        "ip": { "type": ["string", "null"], "maxLength": 64 },
+        "port": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535 },
+        "caps": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  }
+}

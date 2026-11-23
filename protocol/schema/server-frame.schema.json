@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "server-frame.schema.json",
+  "title": "CrossMessage v1 hub -> client frame",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "agent_id", "protocol", "codec", "agents", "pending"],
+      "properties": {
+        "t": { "const": "welcome" },
+        "agent_id": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+        "protocol": { "const": 1 },
+        "codec": { "enum": ["json", "msgpack"] },
+        "agents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/agentSummary" }
+        },
+        "pending": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Number of replayed msg frames snapshotted at welcome time (unacked direct + room backlog)."
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "msg"],
+      "properties": {
+        "t": { "const": "msg" },
+        "msg": { "$ref": "envelope.schema.json" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "ids", "rooms"],
+      "properties": {
+        "t": { "const": "ack" },
+        "ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }
+        },
+        "rooms": {
+          "type": "array",
+          "items": { "$ref": "envelope.schema.json#/$defs/roomAck" }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "agents"],
+      "properties": {
+        "t": { "const": "presence" },
+        "agents": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/agentSummary" }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "action", "name", "members"],
+      "properties": {
+        "t": { "const": "room" },
+        "action": { "enum": ["joined", "left", "list"] },
+        "name": { "type": "string", "pattern": "^[A-Za-z0-9._-]{1,128}$" },
+        "members": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Addresses (machine/harness/name) of currently online members."
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "ts"],
+      "properties": {
+        "t": { "const": "pong" },
+        "ts": { "type": "integer" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "code", "message"],
+      "properties": {
+        "t": { "const": "error" },
+        "code": {
+          "enum": [
+            "invalid_frame",
+            "unauthorized",
+            "unknown_agent",
+            "ambiguous_agent",
+            "not_joined",
+            "too_large",
+            "rate_limited",
+            "unsupported_codec",
+            "protocol_mismatch",
+            "internal"
+          ]
+        },
+        "message": { "type": "string" }
+      }
+    }
+  ],
+  "$defs": {
+    "agentSummary": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "id",
+        "address",
+        "machine",
+        "harness",
+        "name",
+        "status",
+        "last_seen",
+        "ip",
+        "port"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+        "address": { "$ref": "envelope.schema.json#/$defs/address" },
+        "machine": { "type": "string" },
+        "harness": { "type": "string" },
+        "name": {
+          "type": "string",
+          "description": "Short agent name (third address component)."
+        },
+        "status": { "enum": ["idle", "busy"] },
+        "last_seen": { "type": "integer" },
+        "ip": { "type": ["string", "null"] },
+        "port": { "type": ["integer", "null"], "minimum": 0, "maximum": 65535 }
+      }
+    }
+  }
+}

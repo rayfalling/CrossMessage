@@ -1,0 +1,27 @@
+{
+  "t": "presence",
+  "agents": [
+    {
+      "id": "0192f3a4-3333-7abc-8def-0123456789ab",
+      "address": "workstation-01/claude-code/builder",
+      "machine": "workstation-01",
+      "harness": "claude-code",
+      "name": "builder",
+      "status": "busy",
+      "last_seen": 1763912945123,
+      "ip": "10.0.0.12",
+      "port": 0
+    },
+    {
+      "id": "0192f3a4-1111-7abc-8def-0123456789ab",
+      "address": "workstation-02/deepseek/reviewer",
+      "machine": "workstation-02",
+      "harness": "deepseek",
+      "name": "reviewer",
+      "status": "idle",
+      "last_seen": 1763912946000,
+      "ip": null,
+      "port": null
+    }
+  ]
+}

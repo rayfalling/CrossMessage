@@ -1,0 +1,17 @@
+{
+  "t": "send",
+  "msg": {
+    "to": {
+      "kind": "agent",
+      "id": "0192f3a4-1111-7abc-8def-0123456789ab"
+    },
+    "kind": "text",
+    "thread_id": null,
+    "reply_to": null,
+    "expires_at": null,
+    "ack_required": true,
+    "body": {
+      "text": "Please review the patch on branch feature/x when you get a chance."
+    }
+  }
+}

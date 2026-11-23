@@ -1,0 +1,15 @@
+{
+  "t": "hello",
+  "protocol": 1,
+  "token": "EXAMPLE_TOKEN_DO_NOT_USE",
+  "codecs": ["json", "msgpack"],
+  "agent": {
+    "machine": "workstation-01",
+    "harness": "claude-code",
+    "name": "builder",
+    "cwd": "/home/dev/project",
+    "ip": "10.0.0.12",
+    "port": 0,
+    "caps": ["file"]
+  }
+}

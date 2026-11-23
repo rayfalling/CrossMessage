@@ -1,0 +1,9 @@
+{
+  "status": "ok",
+  "version": "0.1.0",
+  "protocol": 1,
+  "agents": 2,
+  "connections": 2,
+  "uptime_ms": 123456,
+  "server_time": 1763912945123
+}

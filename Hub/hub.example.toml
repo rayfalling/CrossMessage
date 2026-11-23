@@ -1,0 +1,31 @@
+# CrossMessage Hub example configuration.
+#
+# Precedence: CLI flags > environment (CM_HUB_TOKEN) > this file > built-in defaults.
+# Paths are relative to the process working directory unless absolute.
+
+[server]
+bind = "127.0.0.1:8787"
+data_dir = "Hub/data"
+
+[auth]
+# PLACEHOLDER ONLY. Generate a real token, e.g. `openssl rand -hex 32`,
+# and prefer supplying it via CM_HUB_TOKEN instead of committing it.
+token = "REPLACE_ME_WITH_A_LONG_RANDOM_TOKEN"
+
+[limits]
+max_message_bytes = 1048576      # 1 MiB per WebSocket frame
+max_file_bytes = 536870912       # 512 MiB per uploaded file
+hello_timeout_ms = 10000         # first frame must arrive within 10 s
+outbound_queue = 256             # frames buffered per connection
+outbound_queue_bytes = 8388608   # encoded bytes buffered per connection (>= max_message_bytes + 64 KiB)
+max_connections = 1024           # concurrent WebSocket connections
+
+[heartbeat]
+interval_ms = 15000              # server sweep upper bound; actual = min(interval, 5 s, timeout/2)
+timeout_ms = 45000               # drop a connection after 45 s of silence
+
+[retention]
+inbox_ttl_ms = 604800000         # 7 days
+max_inbox_per_agent = 10000      # oldest unacked messages beyond this are trimmed
+room_history_max = 10000         # newest messages kept per room
+file_ttl_ms = 2592000000         # 30 days

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "health.schema.json",
+  "title": "CrossMessage v1 GET /health response",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["status", "version", "protocol", "agents", "connections", "uptime_ms", "server_time"],
+  "properties": {
+    "status": { "const": "ok" },
+    "version": { "type": "string" },
+    "protocol": { "const": 1 },
+    "agents": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Distinct online agent addresses."
+    },
+    "connections": {
+      "type": "integer",
+      "minimum": 0,
+      "description": "Open WebSocket connections."
+    },
+    "uptime_ms": { "type": "integer", "minimum": 0 },
+    "server_time": { "type": "integer" }
+  }
+}

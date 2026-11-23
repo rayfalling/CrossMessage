@@ -1,0 +1,142 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "envelope.schema.json",
+  "title": "CrossMessage v1 envelope",
+  "type": "object",
+  "additionalProperties": true,
+  "required": [
+    "id",
+    "seq",
+    "from",
+    "from_id",
+    "to",
+    "kind",
+    "thread_id",
+    "reply_to",
+    "sent_at",
+    "expires_at",
+    "ack_required",
+    "body"
+  ],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+    "seq": { "type": "integer", "minimum": 0 },
+    "from": { "$ref": "#/$defs/address" },
+    "from_id": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+    "to": { "$ref": "#/$defs/to" },
+    "kind": { "enum": ["text", "task", "result", "notice", "file"] },
+    "thread_id": { "type": ["string", "null"] },
+    "reply_to": { "type": ["string", "null"] },
+    "sent_at": { "type": "integer", "minimum": 0 },
+    "expires_at": { "type": ["integer", "null"] },
+    "ack_required": { "type": "boolean" },
+    "body": { "$ref": "#/$defs/body" }
+  },
+  "$defs": {
+    "address": {
+      "type": "string",
+      "maxLength": 200,
+      "pattern": "^[^/\\\\\\s\\u0000-\\u001F\\u007F-\\u009F\\u00AD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890-\\u0891\\u08E2\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\uFFF9-\\uFFFB]{1,64}/[^/\\\\\\s\\u0000-\\u001F\\u007F-\\u009F\\u00AD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890-\\u0891\\u08E2\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\uFFF9-\\uFFFB]{1,64}/[^/\\\\\\s\\u0000-\\u001F\\u007F-\\u009F\\u00AD\\u0600-\\u0605\\u061C\\u06DD\\u070F\\u0890-\\u0891\\u08E2\\u180E\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u206F\\uFEFF\\uFFF9-\\uFFFB]{1,64}$",
+      "description": "Full address machine/harness/name. Case-sensitive; components are 1..=64 Unicode scalar values and must not contain '/', backslash, whitespace, Cc, or Cf. The pattern covers BMP Cf; the Hub also rejects supplementary-plane Cf (U+110BD, U+110CD, U+13430–1343F, U+1BCA0–1BCA3, U+1D173–1D17A, U+E0001, U+E0020–E007F)."
+    },
+    "to": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["kind"],
+          "properties": {
+            "kind": { "const": "agent" },
+            "id": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" },
+            "name": { "$ref": "#/$defs/address" }
+          },
+          "oneOf": [
+            { "required": ["id"], "not": { "required": ["name"] } },
+            { "required": ["name"], "not": { "required": ["id"] } }
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["kind", "name"],
+          "properties": {
+            "kind": { "const": "room" },
+            "name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9._-]{1,128}$",
+              "not": {
+                "anyOf": [
+                  { "enum": [".", ".."] },
+                  { "pattern": "\\.$" },
+                  { "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(\\.|$)" }
+                ]
+              },
+              "description": "ASCII letters, digits, '-', '_', '.'; not '.' or '..', no trailing '.', and not a Windows device name."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["kind"],
+          "properties": { "kind": { "const": "broadcast" } }
+        }
+      ]
+    },
+    "body": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["text"],
+          "properties": { "text": { "type": "string" } }
+        },
+        {
+          "type": "object",
+          "additionalProperties": true,
+          "required": ["file_id", "name", "size", "sha256"],
+          "properties": {
+            "file_id": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+            "name": { "type": "string", "maxLength": 200 },
+            "size": { "type": "integer", "minimum": 0 },
+            "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+          }
+        }
+      ]
+    },
+    "roomAck": {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["name", "seq"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "anyOf": [
+              { "enum": [".", ".."] },
+              { "pattern": "\\.$" },
+              { "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(\\.|$)" }
+            ]
+          }
+        },
+        "seq": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "incomingMessage": {
+      "description": "Client-supplied part of an envelope. The hub assigns id, seq, from, from_id, and sent_at. Unknown fields (including a client-supplied `from`) are ignored. kind 'file' requires a file body; every other kind requires a text body.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["to", "kind", "body"],
+      "properties": {
+        "to": { "$ref": "#/$defs/to" },
+        "kind": { "enum": ["text", "task", "result", "notice", "file"] },
+        "thread_id": { "type": ["string", "null"] },
+        "reply_to": { "type": ["string", "null"] },
+        "expires_at": { "type": ["integer", "null"] },
+        "ack_required": { "type": "boolean", "default": true },
+        "body": { "$ref": "#/$defs/body" }
+      }
+    }
+  }
+}

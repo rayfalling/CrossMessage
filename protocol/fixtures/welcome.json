@@ -1,0 +1,20 @@
+{
+  "t": "welcome",
+  "agent_id": "0192f3a4-3333-7abc-8def-0123456789ab",
+  "protocol": 1,
+  "codec": "json",
+  "agents": [
+    {
+      "id": "0192f3a4-3333-7abc-8def-0123456789ab",
+      "address": "workstation-01/claude-code/builder",
+      "machine": "workstation-01",
+      "harness": "claude-code",
+      "name": "builder",
+      "status": "idle",
+      "last_seen": 1763912945123,
+      "ip": "10.0.0.12",
+      "port": 0
+    }
+  ],
+  "pending": 2
+}

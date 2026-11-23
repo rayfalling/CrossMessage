@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "client-frame.schema.json",
+  "title": "CrossMessage v1 client -> hub frame",
+  "oneOf": [
+    { "$ref": "hello.schema.json" },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "msg"],
+      "properties": {
+        "t": { "const": "send" },
+        "msg": { "$ref": "envelope.schema.json#/$defs/incomingMessage" }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t"],
+      "properties": {
+        "t": { "const": "ack" },
+        "ids": {
+          "description": "Omitted means an empty array.",
+          "type": "array",
+          "items": { "type": "string", "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$" }
+        },
+        "rooms": {
+          "description": "Omitted means an empty array.",
+          "type": "array",
+          "items": { "$ref": "envelope.schema.json#/$defs/roomAck" }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "action", "name"],
+      "properties": {
+        "t": { "const": "room" },
+        "action": { "enum": ["join", "leave", "list"] },
+        "name": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,128}$",
+          "not": {
+            "anyOf": [
+              { "enum": [".", ".."] },
+              { "pattern": "\\.$" },
+              { "pattern": "^([Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(\\.|$)" }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "status"],
+      "properties": {
+        "t": { "const": "status" },
+        "status": { "enum": ["idle", "busy"] }
+      }
+    },
+    {
+      "type": "object",
+      "additionalProperties": true,
+      "required": ["t", "ts"],
+      "properties": {
+        "t": { "const": "ping" },
+        "ts": { "type": "integer" }
+      }
+    }
+  ]
+}

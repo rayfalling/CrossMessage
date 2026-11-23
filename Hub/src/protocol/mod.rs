@@ -1,0 +1,310 @@
+//! Wire protocol types for CrossMessage v1.
+//!
+//! The HTTP/WebSocket layer lives in [`crate::net`]; this module is purely
+//! data types plus validation, so it can be reused by adapters and tests.
+
+pub mod codec;
+pub mod envelope;
+
+use serde::{Deserialize, Deserializer, Serialize};
+use uuid::Uuid;
+
+pub use codec::{Codec, WireFrame};
+pub use envelope::{
+    AgentInfo, AgentStatus, AgentSummary, Body, Envelope, FileBody, IncomingMessage, MsgKind,
+    RoomAck, TextBody, To,
+};
+
+/// Protocol version understood by this hub.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// First client frame. Always JSON, regardless of the negotiated codec.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hello {
+    pub protocol: u8,
+    /// Missing, null, or empty is reported as `unauthorized`, not
+    /// `invalid_frame`.
+    #[serde(default, deserialize_with = "deserialize_token")]
+    pub token: String,
+    #[serde(default)]
+    pub codecs: Vec<String>,
+    pub agent: AgentInfo,
+}
+
+fn deserialize_token<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomAction {
+    Join,
+    Leave,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomResponseAction {
+    Joined,
+    Left,
+    List,
+}
+
+/// Client -> hub frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ClientFrame {
+    Hello(Hello),
+    Send {
+        msg: IncomingMessage,
+    },
+    Ack {
+        #[serde(default)]
+        ids: Vec<Uuid>,
+        #[serde(default)]
+        rooms: Vec<RoomAck>,
+    },
+    Room {
+        action: RoomAction,
+        name: String,
+    },
+    Status {
+        status: AgentStatus,
+    },
+    Ping {
+        ts: i64,
+    },
+}
+
+/// Hub -> client frames.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum ServerFrame {
+    Welcome {
+        agent_id: Uuid,
+        protocol: u8,
+        codec: Codec,
+        agents: Vec<AgentSummary>,
+        pending: u64,
+    },
+    Msg {
+        msg: Envelope,
+    },
+    Ack {
+        ids: Vec<Uuid>,
+        rooms: Vec<RoomAck>,
+    },
+    Presence {
+        agents: Vec<AgentSummary>,
+    },
+    Room {
+        action: RoomResponseAction,
+        name: String,
+        members: Vec<String>,
+    },
+    Pong {
+        ts: i64,
+    },
+    Error {
+        code: crate::error::ErrorCode,
+        message: String,
+    },
+}
+
+/// Reject agent addresses that could confuse routing or logs.
+pub fn validate_agent_info(info: &AgentInfo) -> Result<(), String> {
+    validate_component("agent.machine", &info.machine)?;
+    validate_component("agent.harness", &info.harness)?;
+    validate_component("agent.name", &info.name)?;
+    if info
+        .cwd
+        .as_deref()
+        .is_some_and(|c| c.chars().count() > 1024)
+    {
+        return Err("agent.cwd is longer than 1024 characters".to_string());
+    }
+    if info.ip.as_deref().is_some_and(|ip| ip.chars().count() > 64) {
+        return Err("agent.ip is longer than 64 characters".to_string());
+    }
+    Ok(())
+}
+
+/// Validate a full routing address `machine/harness/name`. Used for
+/// `to.agent.name`; short names are not accepted there.
+pub fn validate_address(value: &str) -> Result<(), String> {
+    let count = value.chars().count();
+    if count == 0 || count > 200 {
+        return Err("agent address must be 1..=200 characters".to_string());
+    }
+    let parts: Vec<&str> = value.split('/').collect();
+    if parts.len() != 3 {
+        return Err("agent address must be machine/harness/name (3 segments)".to_string());
+    }
+    validate_component("agent address machine", parts[0])?;
+    validate_component("agent address harness", parts[1])?;
+    validate_component("agent address name", parts[2])?;
+    Ok(())
+}
+
+fn validate_component(label: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Err(format!("{label} must not be empty"));
+    }
+    if value.chars().count() > 64 {
+        return Err(format!("{label} is longer than 64 characters"));
+    }
+    if value
+        .chars()
+        .any(|c| c == '/' || c == '\\' || c.is_whitespace() || c.is_control() || is_format_char(c))
+    {
+        return Err(format!(
+            "{label} must not contain '/', '\\', whitespace, control, or format characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Unicode `Cf` (format) code points. Rust's `char::is_control` covers `Cc`
+/// only; these are rejected explicitly.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Room names are used in filesystem paths (`logs/rooms/<room>-<hash8>.jsonl`),
+/// so the accepted character set is intentionally narrow and Windows-hostile
+/// names are rejected.
+pub fn validate_room_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("room name must not be empty".to_string());
+    }
+    if name.chars().count() > 128 {
+        return Err("room name is longer than 128 characters".to_string());
+    }
+    if name.trim() != name {
+        return Err("room name must not have leading or trailing whitespace".to_string());
+    }
+    if name == "." || name == ".." {
+        return Err("room name must not be '.' or '..'".to_string());
+    }
+    if name.ends_with('.') {
+        return Err("room name must not end with '.'".to_string());
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Err(
+            "room name may only contain ASCII letters, digits, '-', '_', and '.'".to_string(),
+        );
+    }
+    let stem = name
+        .to_ascii_uppercase()
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if is_windows_reserved_name(&stem) {
+        return Err(format!("room name {name:?} is a reserved device name"));
+    }
+    Ok(())
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    if matches!(stem, "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    if bytes.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) {
+        return (b'1'..=b'9').contains(&bytes[3]);
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_names_are_restricted() {
+        for ok in ["build", "build-77", "a.b_c-d", "A1", ".hidden", "com0"] {
+            assert!(validate_room_name(ok).is_ok(), "{ok} should be accepted");
+        }
+        for bad in [
+            "", ".", "..", "build.", " build", "build ", "a:b", "a/b", "a\\b", "a b", "café",
+            "CON", "con", "con.txt", "PRN", "AUX", "NUL", "COM1", "com9.txt", "LPT1",
+        ] {
+            assert!(
+                validate_room_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        let long = "a".repeat(129);
+        assert!(validate_room_name(&long).is_err());
+    }
+
+    #[test]
+    fn addresses_require_three_well_formed_components() {
+        assert!(validate_address("m1/cc/bob").is_ok());
+        assert!(validate_address("机器/claude-code/builder").is_ok());
+        for bad in [
+            "",
+            "bob",
+            "m1/cc",
+            "m1/cc/bob/extra",
+            "m1//bob",
+            "m1/cc/",
+            "m1/cc/bo b",
+            "m1/cc/bo\u{200B}b",
+            "m1/cc/bo\u{00AD}b",
+        ] {
+            assert!(validate_address(bad).is_err(), "{bad:?} should be rejected");
+        }
+        let long = format!("m1/cc/{}", "a".repeat(65));
+        assert!(validate_address(&long).is_err());
+    }
+
+    #[test]
+    fn format_characters_are_rejected_in_agent_components() {
+        let mut info = AgentInfo {
+            machine: "m1".to_string(),
+            harness: "cc".to_string(),
+            name: "bob".to_string(),
+            cwd: None,
+            ip: None,
+            port: None,
+            caps: Vec::new(),
+        };
+        assert!(validate_agent_info(&info).is_ok());
+        info.name = "bo\u{200B}b".to_string();
+        assert!(validate_agent_info(&info).is_err());
+        info.name = "café".to_string();
+        assert!(validate_agent_info(&info).is_ok());
+    }
+}

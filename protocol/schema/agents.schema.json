@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agents.schema.json",
+  "title": "CrossMessage v1 GET /api/agents response",
+  "type": "object",
+  "additionalProperties": true,
+  "required": ["agents", "server_time"],
+  "properties": {
+    "agents": {
+      "type": "array",
+      "items": { "$ref": "server-frame.schema.json#/$defs/agentSummary" }
+    },
+    "server_time": { "type": "integer" }
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "t": "room",
+  "action": "left",
+  "name": "build",
+  "members": ["workstation-02/deepseek/reviewer"]
+}
