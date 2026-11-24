@@ -168,4 +168,4 @@ npm run build
 
 ## License
 
-License: TBD
+MIT — 见 [LICENSE](LICENSE)。

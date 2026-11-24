@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 description = "CrossMessage hub: a cross-machine messaging bus for AI coding agents"
+license = "MIT"
 publish = false
 
 [[bin]]

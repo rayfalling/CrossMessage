@@ -6,6 +6,7 @@ build-backend = "hatchling.build"
 name = "crossmessage-claude"
 version = "0.1.0"
 description = "Claude Code adapter for the CrossMessage hub (MCP server, hooks, CLI)."
+license = { text = "MIT" }
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

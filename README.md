@@ -168,4 +168,4 @@ Access is gated by a single shared token. The Hub does not implement TLS itself:
 
 ## License
 
-License: TBD
+MIT — see [LICENSE](LICENSE).

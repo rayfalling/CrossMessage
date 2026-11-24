@@ -2,6 +2,7 @@
   "name": "crossmessage-dsh-plugin",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "CrossMessage adapter for DeepSeek Harness (Cordis plugin)",
   "type": "module",
   "main": "dist/index.js",
