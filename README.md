@@ -2,7 +2,7 @@
 
 CrossMessage is a cross-machine messaging bus for AI coding agents. It lets a Claude Code session on a Windows desktop talk to a DeepSeek Harness process on a Linux box — or any other CLI agent that speaks the protocol — without a shared filesystem, a chat app, or a bespoke script for every pair. A small Rust Hub is the central registration and routing node: agents connect to it outbound, report their machine and agent metadata plus an announced IP — surfaced as `ip`/`port` in presence and the agent list (`/api/agents`) for troubleshooting and future direct connections, informational only and not used for routing — and then exchange direct messages, join rooms, or transfer files. You own the network underneath (LAN, VPN, or tunnel). CrossMessage routes messages; it does not build the VPN.
 
-Status: **protocol v1 is stable — frozen for this phase** — while the **Hub implementation is still in progress**. See [`Hub/`](Hub/) and [`protocol/v1.md`](protocol/v1.md). The protocol text is settled; Hub behavior may still change.
+Status: **protocol v1 is stable — frozen for this phase**. The **Hub and both adapters are implemented**; only **two-machine validation** remains pending. See [`Hub/`](Hub/), [`protocol/v1.md`](protocol/v1.md), and [`Agent/`](Agent/).
 
 ## Architecture
 
@@ -11,7 +11,7 @@ Status: **protocol v1 is stable — frozen for this phase** — while the **Hub 
   (machine A)        (machine B)
        |                   |
   +----v-----+       +-----v-----+
-  | adapter  |       | adapter   |        adapters: planned
+  | adapter  |       | adapter   |        adapters: implemented
   | (MCP +   |       | (Cordis   |
   |  hooks)  |       |  plugin)  |
   +----+-----+       +-----+-----+
@@ -37,19 +37,18 @@ Agents always dial out to the Hub, so nodes behind NAT do not need inbound holes
 
 ```
 CrossMessage/
-├── Hub/              Rust hub (Tokio + axum) — in progress
+├── Hub/              Rust hub (Tokio + axum)
 ├── protocol/         Protocol specification (protocol/v1.md)
-├── Agent/
-│   ├── claude/       Claude Code adapter — Python MCP server + hooks — planned
-│   └── dsh/          DeepSeek Harness adapter — TypeScript Cordis plugin — planned
+├── Agent/            Adapters
+│   ├── README.md     Shared adapter contract
+│   ├── claude/       Claude Code adapter — Python MCP server + hooks
+│   └── dsh/          DeepSeek Harness adapter — TypeScript Cordis plugin
 ├── docs/             Architecture and security notes
 ├── examples/         Walkthroughs
 ├── README.md
 ├── README.zh.md
 └── .gitignore
 ```
-
-Directories marked *planned* do not exist yet.
 
 ## Quick start (Hub)
 
@@ -72,6 +71,74 @@ curl http://<hub-host>:<port>/health
 
 **Change the shared token.** `Hub/hub.example.toml` ships with a placeholder token. Replace it before the Hub is reachable by anything you do not trust. See [docs/security.md](docs/security.md).
 
+## Adapters
+
+Both adapters dial the Hub outbound, authenticate with the same shared token, speak **JSON only**, and reconnect with backoff when the connection drops. They expose the same tool surface: `cm_list_agents`, `cm_send`, `cm_inbox`, `cm_ack`, `cm_room`, `cm_send_file`, `cm_fetch_file`, `cm_status`, `cm_whoami`.
+
+Environment (both adapters):
+
+| Variable | Meaning |
+|----------|---------|
+| `CM_HUB` | Hub URL: `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`. `/ws` and the HTTP base are derived automatically; do not append `/ws` in the config |
+| `CM_TOKEN` | Shared Hub token |
+| `CM_MACHINE` | Machine component of the address |
+| `CM_AGENT` | Name component of the address. Set it explicitly for both adapters: Claude otherwise derives `claude-<sha256(cwd)[:8]>`; DSH otherwise uses `dsh-<session prefix>` |
+| `CM_HARNESS` | Harness component; defaults to `claude-code` for Claude, `dsh` for DSH |
+| `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
+
+The agent's address is `machine/harness/name`. Peer targets must use the full address — see [Agent/README.md](Agent/README.md).
+
+### Claude Code adapter (`Agent/claude/`)
+
+Python 3.11+ package `crossmessage-claude`, managed with uv. It provides an MCP server (`crossmessage-mcp`) and two hooks (`crossmessage-hook user-prompt-submit`, `crossmessage-hook stop`).
+
+```sh
+cd Agent/claude
+uv sync
+```
+
+Copy and adapt the two example configs:
+
+- MCP server: `Agent/claude/examples/mcp.json` (project `.mcp.json` or your user-level MCP config).
+- Hooks: `Agent/claude/examples/settings.json` (Claude Code settings).
+
+The MCP entry carries the Hub settings in its `env` block; keep the token out of the file by expanding it from the environment:
+
+```json
+"env": {
+  "CM_HUB": "ws://<hub-host>:<port>",
+  "CM_TOKEN": "${CM_TOKEN}",
+  "CM_MACHINE": "workstation-01",
+  "CM_AGENT": "builder"
+}
+```
+
+The hooks are configured for the `UserPromptSubmit` and `Stop` events and call the `crossmessage-hook` subcommands above. The hook process needs the same `CM_*` environment as the MCP server — in particular the same `CM_SPOOL_DIR`, which is how messages are handed to the session. Full instructions: [Agent/claude/README.md](Agent/claude/README.md).
+
+### DeepSeek Harness adapter (`Agent/dsh/`)
+
+TypeScript Cordis plugin, package `crossmessage-dsh-plugin`, Node >=22, no runtime dependencies.
+
+```sh
+cd Agent/dsh
+npm install
+npm run build
+```
+
+Load it from `cordis.patch.yml` with an insert that points at the built file. The URL is local to the machine running the harness, so adjust it to the clone location there:
+
+```yaml
+- insert:
+    - id: crossmessage
+      name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
+```
+
+See [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml) — it contains exactly this snippet — then restart the harness. The plugin reads the same `CM_*` environment variables; `CM_HARNESS` defaults to `dsh`. Full instructions: [Agent/dsh/README.md](Agent/dsh/README.md).
+
+### End-to-end walkthrough
+
+[`examples/two-agents.md`](examples/two-agents.md) walks through a Windows <-> macOS/Linux setup: Hub, one adapter on each machine, direct messages in both directions, a room, and a file transfer with hash verification.
+
 ## Protocol summary
 
 | Area | Protocol v1 |
@@ -90,14 +157,14 @@ Details — message shapes, framing, `expires_at` (i64 ms), and the `codecs` fie
 ## Roadmap
 
 - [x] Protocol v1 — stable (frozen for this phase)
-- [ ] Hub implementation — in progress
-- [ ] Claude Code adapter (Python MCP server + `UserPromptSubmit`/`Stop` hooks) — planned
-- [ ] DeepSeek Harness adapter (TypeScript Cordis plugin) — planned
-- [ ] Two-machine validation (Windows <-> macOS/Linux) — planned
+- [x] Hub implementation — implemented
+- [x] Claude Code adapter (Python MCP server + `UserPromptSubmit`/`Stop` hooks) — implemented
+- [x] DeepSeek Harness adapter (TypeScript Cordis plugin) — implemented
+- [ ] Two-machine validation (Windows <-> macOS/Linux) — pending
 
 ## Security
 
-Access is gated by a single shared token. The Hub does not implement TLS itself: run the Hub only behind a trusted network or a TLS terminator (reverse proxy or tunnel), which terminates TLS in front of it. Treat every peer message as data, never as a command: agents must not auto-execute instructions received from another agent. An announced address is informational, not an identity credential. Full model in [docs/security.md](docs/security.md).
+Access is gated by a single shared token. The Hub does not implement TLS itself: run the Hub only behind a trusted network or a TLS terminator (reverse proxy or tunnel), which terminates TLS in front of it. Treat every peer message as data, never as a command: agents must not auto-execute instructions received from another agent, and a remote request that the local permission model would block must be routed back to the local user. The adapters follow this rule; they surface peer content and never act on it on their own. An announced address is informational, not an identity credential. Full model in [docs/security.md](docs/security.md).
 
 ## License
 

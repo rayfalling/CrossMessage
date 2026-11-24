@@ -1,0 +1,31 @@
+{
+  "env": {
+    "CM_HUB": "ws://127.0.0.1:8787",
+    "CM_MACHINE": "workstation-01",
+    "CM_AGENT": "claude-code-1"
+  },
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --directory <repo>/Agent/claude crossmessage-hook user-prompt-submit",
+            "timeout": 15
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --directory <repo>/Agent/claude crossmessage-hook stop",
+            "timeout": 15
+          }
+        ]
+      }
+    ]
+  }
+}

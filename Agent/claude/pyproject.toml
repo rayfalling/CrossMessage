@@ -1,0 +1,33 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "crossmessage-claude"
+version = "0.1.0"
+description = "Claude Code adapter for the CrossMessage hub (MCP server, hooks, CLI)."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp>=2.3,<3",
+  "websockets>=12,<16",
+]
+
+[project.scripts]
+crossmessage-mcp = "crossmessage.mcp_server:main"
+crossmessage-hook = "crossmessage.hooks:main"
+crossmessage = "crossmessage.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8",
+  "pytest-asyncio>=0.23",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crossmessage"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]

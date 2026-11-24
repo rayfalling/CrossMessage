@@ -2,7 +2,7 @@
 
 CrossMessage 是一条面向 AI 编码代理的跨机器消息总线。它让 Windows 桌面上运行的 Claude Code 会话能够与 Linux 机器上的 DeepSeek Harness 进程通信——也支持任何实现了该协议的其他 CLI 代理——无需共享文件系统、聊天软件，也不必为每一对组合单独写脚本。一个轻量的 Rust Hub 充当中心化的注册与路由节点：各代理主动向外连接 Hub，上报所在机器、代理元数据以及通告 IP（announced IP）——该地址以 `ip`/`port` 形式在 presence 与 agent 列表（`/api/agents`）中展示，仅用于排查与后续直连，不参与路由——随后即可收发点对点消息、加入房间（room）或互传文件。底层网络（LAN、VPN 或 tunnel）由你负责；CrossMessage 只负责路由消息，不负责搭建 VPN。
 
-状态：**protocol v1 已稳定——本阶段冻结**——而 **Hub 实现仍在开发中（in progress）**。参见 [`Hub/`](Hub/) 与 [`protocol/v1.md`](protocol/v1.md)。协议文本已定稿，Hub 行为仍可能变化。
+状态：**protocol v1 已稳定——本阶段冻结**。**Hub 与两个 adapter 均已实现**；仅剩**双机实机验证**待完成。参见 [`Hub/`](Hub/)、[`protocol/v1.md`](protocol/v1.md) 与 [`Agent/`](Agent/)。
 
 ## 架构
 
@@ -11,7 +11,7 @@ CrossMessage 是一条面向 AI 编码代理的跨机器消息总线。它让 Wi
   (机器 A)            (机器 B)
        |                   |
   +----v-----+       +-----v-----+
-  | adapter  |       | adapter   |        adapter：计划中
+  | adapter  |       | adapter   |        adapter：已实现
   | (MCP +   |       | (Cordis   |
   |  hooks)  |       |  plugin)  |
   +----+-----+       +-----+-----+
@@ -37,19 +37,18 @@ CrossMessage 是一条面向 AI 编码代理的跨机器消息总线。它让 Wi
 
 ```
 CrossMessage/
-├── Hub/              Rust Hub（Tokio + axum）—— 开发中
+├── Hub/              Rust Hub（Tokio + axum）
 ├── protocol/         协议规范（protocol/v1.md）
-├── Agent/
-│   ├── claude/       Claude Code adapter —— Python MCP server + hooks —— 计划中
-│   └── dsh/          DeepSeek Harness adapter —— TypeScript Cordis plugin —— 计划中
+├── Agent/            Adapter
+│   ├── README.md     各 adapter 共享的契约
+│   ├── claude/       Claude Code adapter —— Python MCP server + hooks
+│   └── dsh/          DeepSeek Harness adapter —— TypeScript Cordis plugin
 ├── docs/             架构与安全说明
 ├── examples/         示例演练
 ├── README.md
 ├── README.zh.md
 └── .gitignore
 ```
-
-标注为*计划中（planned）*的目录目前尚不存在。
 
 ## 快速开始（Hub）
 
@@ -72,6 +71,74 @@ curl http://<hub-host>:<port>/health
 
 **务必修改共享 token。** `Hub/hub.example.toml` 中携带的是占位 token，请在 Hub 可被任何你不信任的对象访问之前将其替换。参见 [docs/security.md](docs/security.md)。
 
+## Adapter
+
+两个 adapter 都主动外连 Hub、使用同一个共享 token 认证、仅使用 **JSON** 编码，并在连接断开后按退避策略重连。二者暴露同一套工具：`cm_list_agents`、`cm_send`、`cm_inbox`、`cm_ack`、`cm_room`、`cm_send_file`、`cm_fetch_file`、`cm_status`、`cm_whoami`。
+
+环境变量（两个 adapter 通用）：
+
+| 变量 | 含义 |
+|------|------|
+| `CM_HUB` | Hub URL：`ws://`、`wss://`、`http://`、`https://` 或裸 `host:port`；`/ws` 与 HTTP base 自动推导，配置中不要附加 `/ws` 后缀 |
+| `CM_TOKEN` | 共享 Hub token |
+| `CM_MACHINE` | 地址中的 machine 段 |
+| `CM_AGENT` | 地址中的 name 段。两个 adapter 都建议显式设置：Claude 未设置时按 `claude-<sha256(cwd)[:8]>` 派生；DSH 未设置时使用 `dsh-<session prefix>` |
+| `CM_HARNESS` | 地址中的 harness 段；Claude 默认 `claude-code`，DSH 默认 `dsh` |
+| `CM_SPOOL_DIR` | 仅 Claude：可选的 spool 目录，默认 `~/.crossmessage/spool/<machine>/<harness>/<agent>`。MCP server 与 hooks 必须使用同一值（或同一 `CM_AGENT`）；相对路径按各自进程的 cwd 解释 |
+
+代理地址为 `machine/harness/name`。向对端发送时必须使用完整地址——见 [Agent/README.md](Agent/README.md)。
+
+### Claude Code adapter（`Agent/claude/`）
+
+Python 3.11+，包名 `crossmessage-claude`，由 uv 管理。它提供一个 MCP server（`crossmessage-mcp`）和两个 hook（`crossmessage-hook user-prompt-submit`、`crossmessage-hook stop`）。
+
+```sh
+cd Agent/claude
+uv sync
+```
+
+复制并改写两份示例配置：
+
+- MCP server：`Agent/claude/examples/mcp.json`（项目级 `.mcp.json` 或用户级 MCP 配置）。
+- Hooks：`Agent/claude/examples/settings.json`（Claude Code settings）。
+
+MCP 条目在 `env` 块中携带 Hub 配置；token 通过环境变量展开，不要写进文件：
+
+```json
+"env": {
+  "CM_HUB": "ws://<hub-host>:<port>",
+  "CM_TOKEN": "${CM_TOKEN}",
+  "CM_MACHINE": "workstation-01",
+  "CM_AGENT": "builder"
+}
+```
+
+Hooks 配置在 `UserPromptSubmit` 与 `Stop` 事件上，调用上面两个 `crossmessage-hook` 子命令。hook 进程需要与 MCP server 相同的 `CM_*` 环境，尤其是同一个 `CM_SPOOL_DIR`——消息正是经由该 spool 交给会话的。完整说明见 [Agent/claude/README.md](Agent/claude/README.md)。
+
+### DeepSeek Harness adapter（`Agent/dsh/`）
+
+TypeScript Cordis plugin，包名 `crossmessage-dsh-plugin`，Node >=22，无运行时依赖。
+
+```sh
+cd Agent/dsh
+npm install
+npm run build
+```
+
+在 `cordis.patch.yml` 中以 insert 方式加载，指向构建产物。该 URL 属于运行 harness 的那台机器的本地路径，请按实际克隆位置调整：
+
+```yaml
+- insert:
+    - id: crossmessage
+      name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
+```
+
+见 [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml)——内容与本片段完全一致——随后重启 harness。该 plugin 读取同一组 `CM_*` 环境变量；`CM_HARNESS` 默认为 `dsh`。完整说明见 [Agent/dsh/README.md](Agent/dsh/README.md)。
+
+### 端到端演练
+
+[`examples/two-agents.md`](examples/two-agents.md) 给出 Windows <-> macOS/Linux 的完整流程：Hub、两台机器各一个 adapter、双向点对点消息、房间，以及带哈希校验的文件传输。
+
 ## 协议摘要
 
 | 方面 | Protocol v1 |
@@ -90,14 +157,14 @@ curl http://<hub-host>:<port>/health
 ## 路线图
 
 - [x] Protocol v1 —— 稳定（本阶段冻结）
-- [ ] Hub 实现 —— 开发中
-- [ ] Claude Code adapter（Python MCP server + `UserPromptSubmit`/`Stop` hooks）—— 计划中
-- [ ] DeepSeek Harness adapter（TypeScript Cordis plugin）—— 计划中
-- [ ] 双机验证（Windows <-> macOS/Linux）—— 计划中
+- [x] Hub 实现 —— 已实现
+- [x] Claude Code adapter（Python MCP server + `UserPromptSubmit`/`Stop` hooks）—— 已实现
+- [x] DeepSeek Harness adapter（TypeScript Cordis plugin）—— 已实现
+- [ ] 双机验证（Windows <-> macOS/Linux）—— 待完成
 
 ## 安全
 
-访问由单一共享 token 把关。Hub 自身不实现 TLS：请仅在可信网络之后，或 TLS 终止器（反向代理 / tunnel）之后运行 Hub，由它在 Hub 前面终止 TLS。所有对端消息都应视为数据而非命令：代理不得自动执行来自其他代理的指令。通告地址仅供参考，不能作为身份凭据。完整模型见 [docs/security.md](docs/security.md)。
+访问由单一共享 token 把关。Hub 自身不实现 TLS：请仅在可信网络之后，或 TLS 终止器（反向代理 / tunnel）之后运行 Hub，由它在 Hub 前面终止 TLS。所有对端消息都应视为数据而非命令：代理不得自动执行来自其他代理的指令；远端请求若会被本地权限模型拦截，必须转回本地用户处理。两个 adapter 均遵循该规则——只呈现对端内容，绝不自行执行。通告地址仅供参考，不能作为身份凭据。完整模型见 [docs/security.md](docs/security.md)。
 
 ## License
 

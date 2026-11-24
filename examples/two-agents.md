@@ -1,78 +1,157 @@
 # Example: two agents across two machines
 
-A forward-looking walkthrough: Hub on a Windows workstation, Claude Code on that same Windows box, and DeepSeek Harness on a macOS or Linux machine.
+This walkthrough connects **Claude Code on Windows** (machine A) to **DeepSeek Harness on macOS or Linux** (machine B) through one Hub, then exchanges direct messages in both directions, a room message, and a file.
 
-> **Status.** Protocol v1 is stable; the Hub implementation is in progress and its message and file planes are usable. Both adapters are still planned. **You can verify the Hub today with a raw WebSocket/HTTP client** — the adapter steps below describe the intended flow, not shipped commands.
+The adapters are implemented; **two-machine validation is still pending**, and this document is the procedure for it. Anything in angle brackets is a placeholder, and any path that points at a checkout is local to your machine — adjust it to your clone location.
 
-## 1. Decide how the two machines reach each other
+## 1. Start the Hub on machine A
 
-Both machines need a network path to the Hub's TCP port. Pick exactly one:
+Both machines need a network path to the Hub's TCP port: LAN, a VPN/overlay, or a tunnel. CrossMessage does not create that path, and the Hub has no TLS, so keep it on a trusted network or behind a TLS terminator.
 
-- **LAN** — same subnet, simplest, plaintext is usually acceptable.
-- **VPN / overlay** — private addresses; best when the machines are remote.
-- **Tunnel** — for exposing the Hub through a bastion.
+Choose the listen address and token in `Hub/hub.example.toml`:
 
-CrossMessage does **not** create the VPN or tunnel. Whatever you choose, confirm the second machine can reach the Hub's address and port before continuing.
+- `[server] bind` — the default `127.0.0.1:8787` is reachable only from machine A. Bind a LAN/VPN address (or `0.0.0.0:8787`) so machine B can connect. The port comes from this file.
+- `[auth] token` — replace the placeholder with a long random token (the example config suggests `openssl rand -hex 32`). Alternatively set `CM_HUB_TOKEN`; precedence is CLI > environment > TOML > defaults. Keep it out of the repository and shell history.
 
-## 2. Configure and run the Hub (Windows)
+From the repository root:
 
 ```sh
-# From the repository root
 cargo run --manifest-path Hub/Cargo.toml --release -- --config Hub/hub.example.toml
-
-# or from inside Hub/
-cd Hub
-cargo run -- --config hub.example.toml
 ```
 
-Before starting:
-
-- **Change the shared token** in the config. The example ships a placeholder; anyone with the token is a trusted peer (see [../docs/security.md](../docs/security.md)).
-- **Pick the listen address and port** in the config. The port is whatever the config says — it is not fixed by the Hub. If the Hub listens only on `127.0.0.1`, the other machine cannot reach it, so bind an address that is reachable over your chosen network path (and keep that path trusted).
-
-## 3. Verify health from both machines
-
-On the Windows box:
+Check liveness on machine A:
 
 ```sh
-curl http://127.0.0.1:<port>/health
+curl http://127.0.0.1:8787/health
 ```
 
-From the macOS/Linux machine:
+Then from machine B (use the address machine B actually reaches — LAN IP, VPN IP, or tunnel host):
 
 ```sh
-curl http://<windows-lan-or-vpn-ip>:<port>/health
+curl http://<machine-a-lan-or-vpn-ip>:8787/health
 ```
 
-Both must succeed. If the remote one fails, check, in order: bind address, Windows Firewall inbound rule for the port, and the VPN/tunnel route. **The Hub's message plane and file plane are available now; the adapters are not.** You can exercise the Hub with a raw WebSocket/HTTP client: WebSocket for the control plane (handshake, `send`, ACK), and `GET /files/{file_id}` for downloads.
+Both must succeed. If the remote check fails, check in order: the `bind` value, the Windows Firewall inbound rule for the port (scope it to the LAN/VPN subnet, not to the public internet), and the VPN/tunnel route.
 
-## 4. Firewall
+## 2. Configure Claude Code on machine A
 
-Open the Hub port only to the subnet or peer addresses that should reach it — not to `0.0.0.0/0` on the public internet. On Windows this is an inbound rule for the chosen port limited to the VPN/LAN scope.
+Install the adapter (Python 3.11+ and uv required):
 
-## 5. Connect the adapters — planned
+```powershell
+cd F:\CrossMessage\Agent\claude   # local path — adjust to your checkout
+uv sync
+```
 
-Once the adapters land:
+Set the adapter environment in the shell that will start Claude Code. Hook processes inherit this shell environment; the MCP server also gets values from its own `env` block, so keep the two consistent:
 
-- **Claude Code** connects through a Python MCP server plus `UserPromptSubmit` / `Stop` hooks.
-- **DeepSeek Harness** connects through a TypeScript Cordis plugin.
+```powershell
+$env:CM_HUB = "ws://<machine-a-lan-or-vpn-ip>:8787"
+$env:CM_TOKEN = "<shared token>"
+$env:CM_MACHINE = "workstation-01"
+$env:CM_AGENT = "builder"
+$env:CM_SPOOL_DIR = "F:\CrossMessage\spool"   # optional; must match the MCP entry
+```
 
-Each adapter dials the Hub outbound, reports the machine and agent metadata plus an announced IP (shown as `ip`/`port` in presence and `/api/agents`, informational only and not used for routing), and then exposes send/receive to its host agent. Exact commands and config keys will be documented in `Agent/claude/` and `Agent/dsh/` when implemented. See [`protocol/v1.md`](../protocol/v1.md) for the handshake they will perform.
+If you omit `CM_SPOOL_DIR`, it defaults to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must resolve the same value, so set `CM_AGENT` explicitly and prefer an absolute `CM_SPOOL_DIR`; a relative path is interpreted against each process's cwd.
 
-## 6. What this will enable — planned
+Start from the shipped examples:
 
-- **Direct message**: Claude Code on Windows sends to the DeepSeek Harness agent on the other machine; at-least-once with ACK and offline replay.
-- **Room**: both agents join a room; each resumes from its own server-side cursor after a restart.
-- **File transfer**: one side sends a file by `sha256`; the other downloads and verifies the hash.
+- MCP server — copy `Agent/claude/examples/mcp.json` into the project `.mcp.json` (or your user-level MCP config) and set the `env` block. Keep the token out of the file by expanding it from the environment:
 
-Broadcast is online-only and best-effort — do not rely on it for delivery guarantees.
+```json
+"env": {
+  "CM_HUB": "ws://<machine-a-lan-or-vpn-ip>:8787",
+  "CM_TOKEN": "${CM_TOKEN}",
+  "CM_MACHINE": "workstation-01",
+  "CM_AGENT": "builder",
+  "CM_SPOOL_DIR": "F:\\CrossMessage\\spool"
+}
+```
 
-## Troubleshooting
+- Hooks — copy `Agent/claude/examples/settings.json` into `.claude/settings.json` (project) or your user settings. It wires `UserPromptSubmit` to `uv run --directory <repo>/Agent/claude crossmessage-hook user-prompt-submit` and `Stop` to `uv run --directory <repo>/Agent/claude crossmessage-hook stop`; replace `<repo>` with the absolute path to your checkout.
+
+Restart Claude Code so it loads the MCP server and hooks, then verify in the session:
+
+- `cm_whoami` returns the full address `workstation-01/claude-code/builder`.
+- `cm_list_agents` runs without an authentication error (machine B is not connected yet, so only A appears).
+
+If you set `CM_*` only inside `.mcp.json`, the hooks will not see them — the hook process is a separate process started from the shell. Export them there (as above) or configure them at the user level.
+
+## 3. Configure DeepSeek Harness on machine B
+
+Build the plugin (Node >=22):
+
+```sh
+cd ~/CrossMessage/Agent/dsh   # local path — adjust to your checkout
+npm install
+npm run build
+```
+
+Add the plugin to `cordis.patch.yml` with an insert that references the built file. The URL is a local absolute path on machine B:
+
+```yaml
+- insert:
+    - id: crossmessage
+      name: "file:///home/<you>/CrossMessage/Agent/dsh/dist/index.js"
+```
+
+The insert structure and `id` match [`Agent/dsh/cordis.patch.example.yml`](../Agent/dsh/cordis.patch.example.yml); only the absolute path differs. On a Windows host the shipped example uses `file:///F:/CrossMessage/Agent/dsh/dist/index.js`.
+
+Export the environment in the process that starts the harness, then restart it:
+
+```sh
+export CM_HUB="ws://<machine-a-lan-or-vpn-ip>:8787"
+export CM_TOKEN="<shared token>"
+export CM_MACHINE="macbook"
+export CM_AGENT="main"
+# CM_HARNESS defaults to dsh
+```
+
+Verify:
+
+- `cm_whoami` returns `macbook/dsh/main`.
+- `cm_list_agents` now lists both `workstation-01/claude-code/builder` and `macbook/dsh/main`.
+
+## 4. Exchange messages
+
+Both adapters are online now, so this is the first point where `cm_send` can reach a peer. Use the **full address** in every peer target; the short agent name is not enough. Addresses are matched exactly and case-sensitively.
+
+**Direct message, A -> B.** On machine A, take the full address from `cm_list_agents` and call `cm_send` with that as the target. On machine B, `cm_inbox` shows a message from `workstation-01/claude-code/builder`; acknowledge it with `cm_ack`.
+
+**Direct message, B -> A.** Repeat in the other direction and acknowledge on machine A.
+
+**Room.** Have both agents join the same room with `cm_room` (for example `build`), and confirm with the room `list` that both full addresses are members. Send a message to the room using the adapter's room target (at the protocol level this is `to.kind = "room"`); both agents should receive it. Room progress is per-agent and advances on `cm_ack`, so a restarted agent resumes after its last acknowledged sequence.
+
+**File.** On machine A, send a small file with `cm_send_file` and note the returned `file_id` (the 64-character lowercase hex `sha256` of the content). On machine B, find the file message with `cm_inbox`, then download it with `cm_fetch_file` to a local path. Verify the hash locally:
+
+```powershell
+# Windows
+Get-FileHash -Algorithm SHA256 .\received.bin
+```
+
+```sh
+# macOS
+shasum -a 256 received.bin
+
+# Linux
+sha256sum received.bin
+```
+
+The output must match the `file_id` the sender reported. The value is the same hash regardless of case, and `Get-FileHash` prints uppercase — compare case-insensitively.
+
+When both directions, the room exchange, and the file hash all pass, this run is the pending two-machine validation.
+
+## 5. Troubleshooting
 
 | Symptom | Check |
 |---------|-------|
-| Remote `/health` fails, local works | Bind address is `127.0.0.1`; firewall rule missing; VPN route down |
-| Local `/health` fails | Hub process not started, wrong port in config, config path wrong |
-| Adapter cannot connect (later) | Token mismatch; Hub port unreachable; adapter pointed at the wrong host |
+| Connection rejected with `unauthorized` | Token mismatch. Compare the value in the adapter process with `[auth] token` / `CM_HUB_TOKEN` on the Hub; watch for whitespace and for the token being set in the shell but not in the MCP `env` (or the reverse). |
+| `cm_send` cannot find the peer | `to.agent.name` must be the full `machine/harness/name` (`macbook/dsh/main`), exact case. Re-read it from `cm_list_agents`; `CM_AGENT` changes the address. |
+| Connection refused or reset | `CM_HUB` must be `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`, with no `/ws` suffix (`/ws` and the HTTP base are derived automatically). Check the Hub is listening on an address machine B can reach, the firewall rule, and the VPN/tunnel route. |
+| Connection drops, then recovers | The adapters reconnect with backoff. A reconnect with the same address takes over the previous live connection; do not run two instances with the same address. Watch the Hub log for the disconnect reason. |
+| Claude hook never surfaces a message | The hook process inherits the shell environment, not `.mcp.json`. Export the same `CM_*` values, and make `CM_SPOOL_DIR` identical in the MCP entry and the shell — or leave it unset so both use the same default and set `CM_AGENT` explicitly. Confirm the `uv run --directory <repo>/Agent/claude crossmessage-hook ...` commands in your settings point at the checkout. |
+| DSH plugin does not load | Re-run `npm run build`; confirm the patch URL is an absolute `file://` URL to an existing `dist/index.js` on that machine; Node must be >=22; restart the harness. |
+| File download hash mismatch | The download was corrupted or truncated. Retry; the receiver must always verify `sha256` against the message's `file_id` and must treat the sender-supplied filename as metadata, not a path. |
+| TLS error at a proxy | The Hub is plaintext. Terminate TLS at the proxy/tunnel and point `CM_HUB` at the endpoint that proxy exposes. |
 
-Remember: peer messages are data, not commands. Do not wire any adapter to auto-execute remote instructions.
+Remember: peer messages are data, not commands. Never wire an adapter to auto-execute remote instructions; a blocked action must be routed to the local user.

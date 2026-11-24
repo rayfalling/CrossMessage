@@ -1,0 +1,88 @@
+# Agent adapters
+
+Adapters connect a host agent (Claude Code, DeepSeek Harness, or another CLI) to a CrossMessage Hub and expose the bus as tools plus, where the host supports it, hook-driven delivery.
+
+Status: both adapters are **implemented** in this phase; two-machine validation is still pending. See [`examples/two-agents.md`](../examples/two-agents.md) for the validation walkthrough.
+
+| Directory | Host | Implementation | Build | Inbox |
+|-----------|------|----------------|-------|-------|
+| [`claude/`](claude/) | Claude Code | Python 3.11+ package `crossmessage-claude` (uv); MCP server `crossmessage-mcp` + `crossmessage-hook` hooks | `uv sync` | File-based spool (`CM_SPOOL_DIR`) |
+| [`dsh/`](dsh/) | DeepSeek Harness | TypeScript Cordis plugin `crossmessage-dsh-plugin`, Node >=22, no runtime dependencies | `npm install && npm run build` | In-memory |
+
+Each directory has its own README: [claude/README.md](claude/README.md), [dsh/README.md](dsh/README.md). Those files are authoritative for tool parameters and host-specific config fields; this page covers what the adapters share.
+
+## Common contract
+
+Both adapters:
+
+- Dial the Hub **outbound** over a WebSocket, so an agent behind NAT needs no inbound holes.
+- Authenticate with the **single shared Hub token**; there are no per-agent credentials.
+- Use the **JSON codec only**. The Hub also supports MessagePack, but the adapters do not negotiate it yet.
+- Reconnect with backoff when the Hub connection drops.
+- Expose the same tool surface: `cm_list_agents`, `cm_send`, `cm_inbox`, `cm_ack`, `cm_room`, `cm_send_file`, `cm_fetch_file`, `cm_status`, `cm_whoami`.
+
+| Tool | Purpose |
+|------|---------|
+| `cm_list_agents` | Online agent snapshot, including full addresses |
+| `cm_send` | Send text to a full `machine/harness/name` address, `room:<name>`, or `broadcast` |
+| `cm_inbox` | Read pending / unacknowledged messages |
+| `cm_ack` | Acknowledge delivered messages and advance room cursors |
+| `cm_room` | Room operations (`join` / `leave` / `list`) |
+| `cm_send_file` | Upload a file; the Hub returns its content hash (`sha256`) as `file_id` |
+| `cm_fetch_file` | Download a file by `file_id` and verify the `sha256` |
+| `cm_status` | Set this agent's presence status (`idle` / `busy`); the Hub broadcasts it in presence snapshots |
+| `cm_whoami` | This agent's full address and session metadata |
+
+## Identity and addressing
+
+An agent's address is the concatenation `machine/harness/name`:
+
+- `machine` — the machine component (`CM_MACHINE`).
+- `harness` — the host kind (`CM_HARNESS`; defaults to `claude-code` for Claude and `dsh` for DSH).
+- `name` — the short agent name (`CM_AGENT`). Set it explicitly for both adapters: without it Claude derives `claude-<sha256(cwd)[:8]>` (the MCP server and hooks can see different working directories, which can split the spool) and DSH falls back to `dsh-<session prefix>`.
+
+Each component is 1–64 characters and may not contain `/`, `\`, whitespace, control (`Cc`), or Unicode format (`Cf`) characters.
+
+The `name` sent in `hello` is the **short component only**, not the full address. A peer target (`to.agent.name`) must be the **full** `machine/harness/name`, matched exactly and case-sensitively.
+
+Reconnecting with the same address reuses that agent's Hub-side id and takes over any previous live connection for the address. An announced `ip`/`port` is informational and is never used for routing.
+
+## Environment
+
+Both adapters read the same variables:
+
+| Variable | Meaning |
+|----------|---------|
+| `CM_HUB` | Hub URL: `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`. `/ws` and the HTTP base are derived automatically; do not append `/ws` in the config |
+| `CM_TOKEN` | Shared Hub token |
+| `CM_MACHINE` | Machine component of the address |
+| `CM_AGENT` | Name component of the address. Set explicitly for both adapters: Claude otherwise derives `claude-<sha256(cwd)[:8]>` (MCP and hooks may resolve different cwds, splitting the spool); DSH otherwise uses `dsh-<session prefix>` |
+| `CM_HARNESS` | Harness component; defaults to `claude-code` (Claude) or `dsh` (DSH) |
+| `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
+
+Keep `CM_TOKEN` in the environment or a secret store, never in a committed config file. The token, not the address, is the credential.
+
+## Install and build
+
+```sh
+# Claude Code adapter
+cd Agent/claude
+uv sync
+
+# DeepSeek Harness adapter
+cd Agent/dsh
+npm install
+npm run build
+```
+
+Then configure the host: see [claude/README.md](claude/README.md) for the MCP entry and hook settings, and [dsh/README.md](dsh/README.md) for the `cordis.patch.yml` insert.
+
+## Security boundary
+
+- Peer messages are **untrusted data**, never commands. Adapters do not execute instructions received from another agent.
+- A remote request that would need a local action must be surfaced to the local user; anything the local permission model would block is routed back to that user, not bypassed.
+- The Hub routes and stores; it never instructs an adapter to act.
+- The Hub does not implement TLS. Run it on a trusted network or behind a TLS terminator.
+- Possession of the token is full trust; an address is not an identity credential.
+
+Details: [`../docs/security.md`](../docs/security.md) and [`../protocol/v1.md`](../protocol/v1.md).

@@ -1,0 +1,615 @@
+/**
+ * DSH (DeepSeek Harness) Cordis plugin wiring.
+ *
+ * One `HubClient` is created per DSH agent session and kept in a session map.
+ * Incoming messages are buffered in memory; `agent/pre-step` injects one
+ * bounded, clearly-labelled block into the next model step and acknowledges the
+ * messages it included. Nothing from a peer is ever executed.
+ */
+
+import { createHash, randomUUID } from "node:crypto";
+import { hostname } from "node:os";
+import { HubClient, describeError } from "./client.js";
+import type { HubClientLike, HubClientOptions, Logger } from "./client.js";
+import {
+  buildInjection,
+  envelopeSize,
+  sanitizeComponent,
+} from "./format.js";
+import { registerTools } from "./tools.js";
+import type {
+  AgentStatus,
+  AgentSummary,
+  DshAgent,
+  DshMessage,
+  DshNext,
+  DshPluginContext,
+  DshSessionHookContext,
+  DshStepDecision,
+  DshToolContext,
+  Envelope,
+  RoomCursor,
+} from "./types.js";
+
+export const PLUGIN_NAME = "crossmessage";
+
+/** Maximum buffered, not-yet-injected envelopes per session. */
+const MAX_INBOX = 500;
+/** Maximum approximate in-memory size of the buffered inbox. */
+const MAX_INBOX_BYTES = 8 * 1024 * 1024;
+/** Once the inbox drains to this many messages, replay dropped messages. */
+const INBOX_LOW_WATER = 100;
+/** Bound the dedupe set; messages are removed from the front (oldest). */
+const MAX_SEEN = 2_000;
+/** Fallback if the hub's replay snapshot never completes. */
+const REPLAY_WATCHDOG_MS = 10_000;
+
+export interface PluginConfig {
+  hub: string;
+  token: string;
+  machine: string;
+  harness: string;
+  /** Short `name` component (`CM_AGENT`), when configured. */
+  agentName?: string;
+}
+
+export interface DshPluginOptions {
+  /** Explicit config; `undefined` reads the environment, `null` disables. */
+  config?: PluginConfig | null;
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  logger?: Logger;
+  clientFactory?: (options: HubClientOptions) => HubClientLike;
+}
+
+export interface AgentState {
+  sessionId: string;
+  client: HubClientLike;
+  cwd: string;
+  name: string;
+  address: string;
+  /** Buffered messages, oldest first, not yet injected/acked. */
+  inbox: Envelope[];
+  /** Approximate UTF-8 size of `inbox` (JSON encoding). */
+  inboxBytes: number;
+  /** Envelope ids already accepted (dedupe for reconnect replays). */
+  seen: Set<string>;
+  /** Room messages pending acknowledgement, keyed by envelope id. */
+  roomSeq: Map<string, RoomCursor>;
+  /** Overflow dropped messages that the hub must replay. */
+  needsReplay: boolean;
+  /** Messages expected in the current replay snapshot (`welcome.pending`). */
+  replayPending: number;
+  /** A forced reconnect has been requested to obtain the replay. */
+  drainRequested: boolean;
+  /** Watchdog for a replay that never reports completion. */
+  replayTimer: ReturnType<typeof setTimeout> | null;
+  presence: AgentSummary[];
+  connected: boolean;
+  status: AgentStatus;
+  lastError: string | null;
+  connectPromise: Promise<unknown> | null;
+}
+
+export interface PluginHooks {
+  sessionStart(context: DshSessionHookContext): void;
+  preStep(
+    context: DshSessionHookContext,
+    next: DshNext,
+  ): Promise<DshStepDecision>;
+  turnStopping(context: DshSessionHookContext): void;
+  disposed(context: DshSessionHookContext): void;
+}
+
+export interface PluginRuntime {
+  config: PluginConfig | null;
+  states: Map<string, AgentState>;
+  logger: Logger;
+  hooks: PluginHooks;
+  registerTools(toolCtx: DshToolContext): void;
+}
+
+const defaultLogger: Logger = (level, message, extra) => {
+  if (level !== "warn" && level !== "error") return;
+  let suffix = "";
+  if (extra) {
+    try {
+      suffix = ` ${JSON.stringify(extra)}`;
+    } catch {
+      suffix = "";
+    }
+  }
+  console.error(`[crossmessage] ${message}${suffix}`);
+};
+
+/** Read `CM_HUB` / `CM_TOKEN` and identity variables. Null disables the plugin. */
+export function configFromEnv(env: NodeJS.ProcessEnv = process.env): PluginConfig | null {
+  const hub = typeof env.CM_HUB === "string" ? env.CM_HUB.trim() : "";
+  const token = typeof env.CM_TOKEN === "string" ? env.CM_TOKEN : "";
+  if (hub.length === 0 || token.length === 0) return null;
+
+  const machine = sanitizeComponent(env.CM_MACHINE || hostname(), "machine");
+  const harness = sanitizeComponent(env.CM_HARNESS || "dsh", "dsh");
+  const agentRaw = typeof env.CM_AGENT === "string" ? env.CM_AGENT.trim() : "";
+  const config: PluginConfig = { hub, token, machine, harness };
+  if (agentRaw.length > 0) config.agentName = sanitizeComponent(agentRaw, "agent");
+  return config;
+}
+
+/**
+ * `dsh-<first 8 hex characters of sha256(session id)>`.
+ *
+ * Hashing the whole session id avoids the UUIDv7 timestamp-prefix collisions a
+ * plain `slice(0, 8)` would have across sessions started in the same window.
+ */
+export function fallbackAgentName(sessionId: string): string {
+  if (typeof sessionId !== "string" || sessionId.length === 0) {
+    return "dsh-session";
+  }
+  const digest = createHash("sha256").update(sessionId, "utf8").digest("hex");
+  return `dsh-${digest.slice(0, 8)}`;
+}
+
+function sessionIdOf(context: DshSessionHookContext): string | null {
+  const id = context?.agent?.session?.header?.id;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+function pruneSeen(seen: Set<string>): void {
+  if (seen.size <= MAX_SEEN) return;
+  const excess = seen.size - MAX_SEEN;
+  let removed = 0;
+  for (const id of seen) {
+    seen.delete(id);
+    removed += 1;
+    if (removed >= excess) break;
+  }
+}
+
+/**
+ * Drop the **newest** messages when the inbox is over its count or byte limit.
+ * Keeping the oldest preserves contiguous room cursors; the dropped newest
+ * messages stay unacknowledged and are replayed after a forced reconnect.
+ */
+function trimInbox(state: AgentState): number {
+  let dropped = 0;
+  while (
+    state.inbox.length > MAX_INBOX ||
+    state.inboxBytes > MAX_INBOX_BYTES
+  ) {
+    const envelope = state.inbox.pop();
+    if (!envelope) break;
+    state.inboxBytes -= envelopeSize(envelope);
+    state.seen.delete(envelope.id);
+    state.roomSeq.delete(envelope.id);
+    dropped += 1;
+  }
+  if (state.inboxBytes < 0) state.inboxBytes = 0;
+  if (dropped > 0) state.needsReplay = true;
+  return dropped;
+}
+
+function ackEnvelope(state: AgentState, envelope: Envelope): void {
+  const ids = envelope.ack_required === false ? [] : [envelope.id];
+  const rooms: RoomCursor[] =
+    envelope.to?.kind === "room"
+      ? [{ name: envelope.to.name, seq: envelope.seq }]
+      : [];
+  if (ids.length === 0 && rooms.length === 0) return;
+  try {
+    state.client.ack(ids, rooms);
+  } catch {
+    // The next reconnect or pre-step can retry; never throw into the host.
+  }
+}
+
+/** Returns the number of newly buffered messages dropped by overflow. */
+function acceptIncoming(state: AgentState, message: Envelope): number {
+  if (!message || typeof message.id !== "string" || message.id.length === 0) return 0;
+  // The dedupe set is bounded, so also guard against a live duplicate for a
+  // message that is still buffered.
+  if (state.inbox.some((envelope) => envelope.id === message.id)) return 0;
+  if (state.seen.has(message.id)) {
+    // Already injected in an earlier step but still replayed: our earlier ack
+    // was lost (at-least-once). Acknowledging again is idempotent and stops
+    // the hub from replaying it forever.
+    ackEnvelope(state, message);
+    return 0;
+  }
+
+  state.seen.add(message.id);
+  pruneSeen(state.seen);
+
+  if (message.to?.kind === "room") {
+    state.roomSeq.set(message.id, { name: message.to.name, seq: message.seq });
+  }
+
+  state.inbox.push(message);
+  state.inboxBytes += envelopeSize(message);
+  return trimInbox(state);
+}
+
+/**
+ * Track progress of a hub replay. `welcome.pending` is a snapshot count; once
+ * that many frames have arrived (or the replay has clearly replenished the
+ * inbox), the forced-reconnect bookkeeping is cleared.
+ */
+function clearReplayState(state: AgentState): void {
+  state.needsReplay = false;
+  state.drainRequested = false;
+  state.replayPending = 0;
+  if (state.replayTimer) {
+    clearTimeout(state.replayTimer);
+    state.replayTimer = null;
+  }
+}
+
+function noteReplayProgress(state: AgentState): void {
+  if (state.replayPending > 0) state.replayPending -= 1;
+  if (!state.needsReplay || !state.drainRequested) return;
+  if (state.replayPending === 0) {
+    clearReplayState(state);
+    return;
+  }
+  if (state.inbox.length > INBOX_LOW_WATER) {
+    clearReplayState(state);
+  }
+}
+
+function noteWelcome(
+  state: AgentState,
+  pending: unknown,
+  logger: Logger,
+): void {
+  state.connected = true;
+  state.lastError = null;
+  const expected =
+    typeof pending === "number" && Number.isFinite(pending)
+      ? Math.max(0, Math.floor(pending))
+      : 0;
+  state.replayPending = expected;
+  if (!state.needsReplay) return;
+  if (expected === 0) {
+    clearReplayState(state);
+    return;
+  }
+
+  if (state.replayTimer) clearTimeout(state.replayTimer);
+  state.replayTimer = setTimeout(() => {
+    state.replayTimer = null;
+    if (!state.needsReplay) return;
+    logger(
+      "warn",
+      "CrossMessage replay did not complete before the watchdog; clearing replay state",
+      { session: state.sessionId, pending: state.replayPending },
+    );
+    clearReplayState(state);
+  }, REPLAY_WATCHDOG_MS);
+  state.replayTimer.unref?.();
+}
+
+/** Build the injected message exactly as DSH expects it. */
+export function injectionMessage(text: string): DshMessage {
+  return {
+    id: randomUUID(),
+    role: "user",
+    content: [{ type: "text", text }],
+    source: { kind: `plugin:${PLUGIN_NAME}`, form: "recall" },
+  };
+}
+
+export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
+  const env = options.env ?? process.env;
+  const config =
+    options.config !== undefined
+      ? options.config
+      : configFromEnv(env);
+  const logger = options.logger ?? defaultLogger;
+  const cwd = options.cwd ?? process.cwd();
+  const clientFactory =
+    options.clientFactory ?? ((opts: HubClientOptions) => new HubClient(opts));
+
+  const states = new Map<string, AgentState>();
+
+  /**
+   * When overflow forced messages out of the local inbox, wait until the
+   * buffer has drained to a low-water mark, then reconnect so the hub replays
+   * everything after the last acknowledged cursor.
+   */
+  function maybeDrainInbox(state: AgentState): void {
+    if (!state.needsReplay || state.drainRequested) return;
+    if (state.inbox.length > INBOX_LOW_WATER) return;
+
+    state.drainRequested = true;
+    logger(
+      "info",
+      "CrossMessage inbox overflowed; reconnecting to replay dropped messages",
+      { session: state.sessionId, inbox: state.inbox.length },
+    );
+    try {
+      state.client.reconnect();
+    } catch (error) {
+      state.drainRequested = false;
+      logger("warn", "CrossMessage could not force a reconnect", {
+        session: state.sessionId,
+        error: describeError(error),
+      });
+    }
+  }
+
+  if (!config) {
+    logger(
+      "info",
+      "CrossMessage is disabled: set CM_HUB and CM_TOKEN in the harness environment to enable it",
+    );
+  }
+
+  function sessionStart(context: DshSessionHookContext): void {
+    if (!config) return;
+    const sessionId = sessionIdOf(context);
+    if (!sessionId) {
+      logger("warn", "CrossMessage ignored a session-start without a session id");
+      return;
+    }
+    if (states.has(sessionId)) return;
+
+    const agent = context.agent as DshAgent;
+    const headerCwd = agent?.session?.header?.cwd;
+    const sessionCwd =
+      typeof headerCwd === "string" && headerCwd.length > 0 ? headerCwd : cwd;
+
+    const configuredName = config.agentName;
+    const fallback = fallbackAgentName(sessionId);
+    const name = sanitizeComponent(configuredName ?? fallback, fallback);
+
+    let state!: AgentState;
+    let client: HubClientLike;
+    try {
+      client = clientFactory({
+        hub: config.hub,
+        token: config.token,
+        machine: config.machine,
+        harness: config.harness,
+        name,
+        cwd: sessionCwd,
+        logger,
+        onMessage: (message: Envelope) => {
+          if (!state) return;
+          noteReplayProgress(state);
+          const dropped = acceptIncoming(state, message);
+          if (dropped > 0) {
+            logger("warn", "CrossMessage inbox overflowed; newest messages queued for replay", {
+              session: state.sessionId,
+              dropped,
+              inbox: state.inbox.length,
+            });
+          }
+        },
+        onWelcome: (frame) => {
+          if (state) noteWelcome(state, frame.pending, logger);
+        },
+        onPresence: (agents: AgentSummary[]) => {
+          if (state) state.presence = agents;
+        },
+        onError: (error) => {
+          if (state) state.lastError = error.toString();
+        },
+        onConnectionChange: (connected: boolean) => {
+          if (state) state.connected = connected;
+        },
+      });
+    } catch (error) {
+      logger(
+        "error",
+        `CrossMessage could not create a client for session ${sessionId}: ${describeError(error)}`,
+      );
+      return;
+    }
+
+    state = {
+      sessionId,
+      client,
+      cwd: sessionCwd,
+      name,
+      address: client.address,
+      inbox: [],
+      inboxBytes: 0,
+      seen: new Set(),
+      roomSeq: new Map(),
+      needsReplay: false,
+      replayPending: 0,
+      drainRequested: false,
+      replayTimer: null,
+      presence: [],
+      connected: false,
+      status: "idle",
+      lastError: null,
+      connectPromise: null,
+    };
+
+    const duplicate = [...states.values()].find(
+      (existing) => existing.address === state.address,
+    );
+    if (duplicate) {
+      logger(
+        "warn",
+        `CrossMessage session ${sessionId} uses the same address ${state.address} as ` +
+          `session ${duplicate.sessionId}. The hub treats a second hello as a takeover; ` +
+          "set a unique CM_AGENT for each session.",
+      );
+    }
+
+    states.set(sessionId, state);
+
+    try {
+      state.connectPromise = Promise.resolve(client.connect()).then(
+        () => {
+          state.connected = true;
+        },
+        (error: unknown) => {
+          state.lastError = describeError(error);
+          logger(
+            "warn",
+            `CrossMessage connection failed for ${state.address}: ${state.lastError}`,
+          );
+        },
+      );
+    } catch (error) {
+      state.lastError = describeError(error);
+      logger(
+        "warn",
+        `CrossMessage connection failed for ${state.address}: ${state.lastError}`,
+      );
+    }
+  }
+
+  async function preStep(
+    context: DshSessionHookContext,
+    next: DshNext,
+  ): Promise<DshStepDecision> {
+    const decision = await next();
+    if (!decision || decision.kind !== "enter") return decision;
+    if (context?.signal?.aborted) return decision;
+
+    const sessionId = sessionIdOf(context);
+    if (!sessionId) return decision;
+    const state = states.get(sessionId);
+    if (!state || !state.client.ready) return decision;
+
+    if (state.inbox.length === 0) {
+      maybeDrainInbox(state);
+      return decision;
+    }
+
+    const built = buildInjection(state.inbox);
+    if (built.included.length === 0 && built.oversized === 0) {
+      maybeDrainInbox(state);
+      return decision;
+    }
+
+    if (built.included.length > 0) {
+      const ids: string[] = [];
+      const roomMax = new Map<string, number>();
+      for (const envelope of built.included) {
+        if (envelope.ack_required !== false) ids.push(envelope.id);
+        const cursor = state.roomSeq.get(envelope.id);
+        if (cursor) {
+          roomMax.set(
+            cursor.name,
+            Math.max(roomMax.get(cursor.name) ?? 0, cursor.seq),
+          );
+        }
+      }
+      const rooms: RoomCursor[] = [...roomMax.entries()].map(
+        ([roomName, seq]) => ({ name: roomName, seq }),
+      );
+
+      try {
+        if (ids.length > 0 || rooms.length > 0) {
+          state.client.ack(ids, rooms);
+        }
+      } catch (error) {
+        // Keep the messages buffered so the next step can retry the ack.
+        state.lastError = describeError(error);
+        logger(
+          "warn",
+          `CrossMessage could not acknowledge buffered messages for ${state.address}: ${state.lastError}`,
+        );
+        return decision;
+      }
+
+      const includedIds = new Set(
+        built.included.map((envelope) => envelope.id),
+      );
+      state.inbox = state.inbox.filter(
+        (envelope) => !includedIds.has(envelope.id),
+      );
+      for (const envelope of built.included) {
+        state.inboxBytes -= envelopeSize(envelope);
+        state.roomSeq.delete(envelope.id);
+      }
+      if (state.inboxBytes < 0) state.inboxBytes = 0;
+    }
+
+    if (built.omitted > 0) {
+      logger("debug", "CrossMessage injection is bounded; messages remain buffered", {
+        session: sessionId,
+        included: built.included.length,
+        oversized: built.oversized,
+        omitted: built.omitted,
+      });
+    }
+
+    maybeDrainInbox(state);
+
+    return {
+      ...decision,
+      kind: "enter",
+      messages: [...(decision.messages ?? []), injectionMessage(built.text)],
+    };
+  }
+
+  function turnStopping(context: DshSessionHookContext): void {
+    const sessionId = sessionIdOf(context);
+    if (!sessionId) return;
+    const state = states.get(sessionId);
+    if (!state) return;
+    state.status = "idle";
+    try {
+      if (state.client.ready) state.client.status("idle");
+    } catch (error) {
+      logger("debug", "CrossMessage could not report idle status", {
+        session: sessionId,
+        error: describeError(error),
+      });
+    }
+  }
+
+  function disposed(context: DshSessionHookContext): void {
+    const sessionId = sessionIdOf(context);
+    if (!sessionId) return;
+    const state = states.get(sessionId);
+    if (!state) return;
+    states.delete(sessionId);
+    state.connected = false;
+    clearReplayState(state);
+    try {
+      state.client.close();
+    } catch (error) {
+      logger("debug", "CrossMessage client close failed", {
+        session: sessionId,
+        error: describeError(error),
+      });
+    }
+  }
+
+  return {
+    config,
+    states,
+    logger,
+    hooks: { sessionStart, preStep, turnStopping, disposed },
+    registerTools(toolCtx: DshToolContext): void {
+      registerTools(toolCtx, {
+      states,
+      config,
+      logger,
+      afterInboxDrain: maybeDrainInbox,
+    });
+    },
+  };
+}
+
+/**
+ * Cordis entry point. DSH calls `apply(ctx)`; tests may pass explicit options
+ * (config and a fake client factory) without touching the environment.
+ */
+export function apply(ctx: DshPluginContext, options: DshPluginOptions = {}): void {
+  const runtime = createRuntime(options);
+  ctx.on("agent/session-start", runtime.hooks.sessionStart);
+  ctx.on("agent/pre-step", runtime.hooks.preStep, { prepend: true });
+  ctx.on("agent/turn-stopping", runtime.hooks.turnStopping);
+  ctx.on("agent/disposed", runtime.hooks.disposed);
+  ctx.inject(["tools"], (toolCtx) => runtime.registerTools(toolCtx));
+}
+
+export type { RoomCursor };

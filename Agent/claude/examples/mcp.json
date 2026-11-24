@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "crossmessage": {
+      "command": "uv",
+      "args": [
+        "run",
+        "--directory",
+        "<repo>/Agent/claude",
+        "crossmessage-mcp"
+      ],
+      "env": {
+        "CM_HUB": "ws://127.0.0.1:8787",
+        "CM_MACHINE": "workstation-01",
+        "CM_AGENT": "claude-code-1",
+        "CM_TOKEN": "${CM_TOKEN}"
+      }
+    }
+  }
+}
