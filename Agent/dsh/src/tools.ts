@@ -487,11 +487,29 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
         const message = requiredArg(args, "message");
         const parsed = parseTarget(targetInput);
         if (!parsed.ok) throw new Error(parsed.error);
+        let target: Target = parsed.target;
+        if (targetInput.startsWith("name:")) {
+          const matches = (
+            await state.client.lookup(targetInput.slice("name:".length))
+          ).matches;
+          if (matches.length === 0) {
+            throw new Error(`no registered agent named ${targetInput.slice(5)}`);
+          }
+          if (matches.length > 1) {
+            const candidates = matches
+              .map((match) => `${match.id} (${match.address})`)
+              .join(", ");
+            throw new Error(
+              `ambiguous_name: name matches ${matches.length} agents: ${candidates}`,
+            );
+          }
+          target = { kind: "agent", id: matches[0]!.id };
+        }
         const ackRequired = boolArg(args, "ack", true);
         const previousError = state.lastError;
 
-        state.client.send({
-          to: parsed.target,
+        const sendResult = await state.client.send({
+          to: target,
           kind: "text",
           body: { text: message },
           thread_id: optionalText(args, "thread_id"),
@@ -499,20 +517,30 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           ack_required: ackRequired,
         });
 
-        const confirmation = await confirmDelivery(
-          runtime,
-          state,
-          parsed.target,
-          previousError,
-        );
+        let confirmation: { error: string | null; note: string } = {
+          error: null,
+          note: "",
+        };
+        if (sendResult) {
+          confirmation.note = sendResult.envelope_id
+            ? ` Hub accepted the send (envelope ${sendResult.envelope_id}, seq ${sendResult.seq ?? 0}).`
+            : " Hub accepted the send.";
+        } else {
+          confirmation = await confirmDelivery(
+            runtime,
+            state,
+            target,
+            previousError,
+          );
+        }
         if (confirmation.error) throw new Error(confirmation.error);
 
         let note = "";
-        if (parsed.target.kind === "room") {
+        if (target.kind === "room") {
           note =
             " Room messages always require acknowledgement and are pushed to online " +
             "members except the sender.";
-        } else if (parsed.target.kind === "broadcast") {
+        } else if (target.kind === "broadcast") {
           note = " Broadcast is online-only, best-effort, and never replayed.";
         } else {
           note = ackRequired
@@ -520,9 +548,77 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
             : " It is ephemeral: delivered only if the recipient is online.";
         }
         return (
-          `Sent text message to ${targetDescription(parsed.target)}.${note}` +
+          `Sent text message to ${targetDescription(target)}.${note}` +
           confirmation.note
         );
+      },
+    ),
+  );
+
+  specs.push(
+    defineTool(
+      "cm_rename",
+      "Rename this agent on the CrossMessage bus. The stable agent id, inbox, and " +
+        "room cursors are preserved. The hub closes the socket and the adapter " +
+        "reconnects under the new name.",
+      {
+        name: {
+          type: "string",
+          description: "New short name component (1-64 safe characters).",
+        },
+      },
+      ["name"],
+      async (args, exec) => {
+        const state = requireConnected(stateFor(runtime, exec));
+        const result = await state.client.rename(requiredArg(args, "name"));
+        const parts = result.address.split("/");
+        if (parts.length === 3) {
+          state.name = parts[2]!;
+          state.address = result.address;
+        }
+        return `Renamed ${result.previous_address} -> ${result.address}.`;
+      },
+    ),
+  );
+
+  specs.push(
+    defineTool(
+      "cm_lookup",
+      "Look up registered agents by short name. Returns id/address/machine/" +
+        "harness/online/wakeable. Defaults to the newest three matches; use limit " +
+        "(1-100), since/until (epoch ms), or machine/harness filters to narrow, " +
+        "then send to the returned id:<uuid>.",
+      {
+        name: { type: "string", description: "Short agent name (exact)." },
+        machine: { type: "string", description: "Optional exact machine filter." },
+        harness: { type: "string", description: "Optional exact harness filter." },
+        limit: {
+          type: "string",
+          description: 'Optional integer 1-100 (default "3").',
+        },
+        since: {
+          type: "string",
+          description: "Optional inclusive epoch-ms lower bound on last_seen.",
+        },
+        until: {
+          type: "string",
+          description: "Optional inclusive epoch-ms upper bound on last_seen.",
+        },
+      },
+      ["name"],
+      async (args, exec) => {
+        const state = requireConnected(stateFor(runtime, exec));
+        const limitText = optionalText(args, "limit");
+        const sinceText = optionalText(args, "since");
+        const untilText = optionalText(args, "until");
+        const result = await state.client.lookup(requiredArg(args, "name"), {
+          machine: optionalText(args, "machine") ?? undefined,
+          harness: optionalText(args, "harness") ?? undefined,
+          limit: limitText ? Number(limitText) : undefined,
+          since: sinceText ? Number(sinceText) : undefined,
+          until: untilText ? Number(untilText) : undefined,
+        });
+        return JSON.stringify(result, null, 2);
       },
     ),
   );

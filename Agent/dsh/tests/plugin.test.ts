@@ -30,10 +30,13 @@ import type {
   DownloadResult,
   Envelope,
   FileMeta,
+  LookupResultFrame,
+  RenameResultFrame,
   RoomAction,
   RoomCursor,
   RoomFrame,
   SendInput,
+  SendResultFrame,
   WelcomeFrame,
 } from "../src/types.js";
 
@@ -101,7 +104,7 @@ class FakeClient implements HubClientLike {
     };
   }
 
-  send(input: SendInput): void {
+  async send(input: SendInput): Promise<SendResultFrame | null> {
     this.sent.push(input);
     if (this.sendErrorCode) {
       this.options.onError?.(
@@ -112,6 +115,37 @@ class FakeClient implements HubClientLike {
         ),
       );
     }
+    return null;
+  }
+
+  async rename(name: string): Promise<RenameResultFrame> {
+    return {
+      t: "rename_result",
+      status: "renamed",
+      changed: true,
+      agent_id: this.agentId ?? "fake-agent-id",
+      address: `${this.address.split("/").slice(0, 2).join("/")}/${name}`,
+      previous_address: this.address,
+    };
+  }
+
+  async lookup(name: string): Promise<LookupResultFrame> {
+    return {
+      t: "lookup_result",
+      truncated: false,
+      matches: [
+        {
+          id: this.agentId ?? "fake-agent-id",
+          address: this.address,
+          machine: this.address.split("/")[0] ?? "m",
+          harness: this.address.split("/")[1] ?? "h",
+          name,
+          online: true,
+          wakeable: false,
+          last_seen: 0,
+        },
+      ],
+    };
   }
 
   ack(ids: string[] = [], rooms: RoomCursor[] = []): void {
@@ -350,7 +384,7 @@ function stateFor(
 // Registration
 // ---------------------------------------------------------------------------
 
-test("apply registers the four DSH hooks and nine tools", () => {
+test("apply registers the four DSH hooks and eleven tools", () => {
   const { hooks, tools, getInjectedNames } = setup();
 
   assert.deepEqual([...hooks.keys()].sort(), [
@@ -365,7 +399,7 @@ test("apply registers the four DSH hooks and nine tools", () => {
   assert.equal(hookOf(hooks, "agent/pre-step").options?.prepend, true);
 
   assert.deepEqual(getInjectedNames(), ["tools"]);
-  assert.equal(tools.length, 9);
+  assert.equal(tools.length, 11);
   assert.deepEqual(
     tools.map((spec) => spec.name).sort(),
     [
@@ -373,6 +407,8 @@ test("apply registers the four DSH hooks and nine tools", () => {
       "cm_fetch_file",
       "cm_inbox",
       "cm_list_agents",
+      "cm_lookup",
+      "cm_rename",
       "cm_room",
       "cm_send",
       "cm_send_file",

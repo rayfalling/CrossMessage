@@ -11,7 +11,7 @@
 // CrossMessage protocol v1
 // ---------------------------------------------------------------------------
 
-export type Codec = "json";
+export type Codec = "json" | "msgpack";
 
 export interface AgentComponents {
   machine: string;
@@ -23,6 +23,12 @@ export interface HelloAgent {
   machine: string;
   harness: string;
   name: string;
+  /** Stable id claim (v2), used to reconcile a rename across reconnect. */
+  id?: string;
+  /** Rooms to join at registration (v2). */
+  rooms?: string[];
+  /** Opaque host session reference used for wake (v2). */
+  session?: string;
   cwd?: string | null;
   ip?: string | null;
   port?: number | null;
@@ -31,8 +37,9 @@ export interface HelloAgent {
 
 export interface HelloFrame {
   t: "hello";
-  protocol: 1;
-  token: string;
+  protocol: 1 | 2;
+  token?: string;
+  credential?: string;
   codecs: Codec[];
   agent: HelloAgent;
 }
@@ -56,6 +63,8 @@ export interface WelcomeFrame {
   agent_id: string;
   protocol: number;
   codec: string;
+  features?: string[];
+  rooms?: string[];
   agents: AgentSummary[];
   pending: number;
 }
@@ -148,6 +157,52 @@ export interface ErrorFrame {
   message: string;
 }
 
+export type SendStatus = "accepted" | "rejected";
+
+export interface SendResultFrame {
+  t: "send_result";
+  request_id?: string;
+  status: SendStatus;
+  envelope_id?: string;
+  seq?: number;
+  to?: Target;
+  code?: string;
+  message?: string;
+}
+
+export type RenameStatus = "renamed" | "rejected";
+
+export interface RenameResultFrame {
+  t: "rename_result";
+  request_id?: string;
+  status: RenameStatus;
+  changed: boolean;
+  agent_id: string;
+  address: string;
+  previous_address: string;
+  code?: string;
+  message?: string;
+}
+
+export interface LookupMatch {
+  id: string;
+  address: string;
+  machine: string;
+  harness: string;
+  name: string;
+  online: boolean;
+  wakeable: boolean;
+  host?: string;
+  last_seen: number;
+}
+
+export interface LookupResultFrame {
+  t: "lookup_result";
+  request_id?: string;
+  truncated: boolean;
+  matches: LookupMatch[];
+}
+
 export type ServerFrame =
   | WelcomeFrame
   | MsgFrame
@@ -155,7 +210,10 @@ export type ServerFrame =
   | PresenceFrame
   | RoomFrame
   | PongFrame
-  | ErrorFrame;
+  | ErrorFrame
+  | SendResultFrame
+  | RenameResultFrame
+  | LookupResultFrame;
 
 export interface FileMeta {
   file_id: string;

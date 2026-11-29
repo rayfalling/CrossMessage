@@ -20,6 +20,7 @@ import { registerTools } from "./tools.js";
 import type {
   AgentStatus,
   AgentSummary,
+  Codec,
   DshAgent,
   DshMessage,
   DshNext,
@@ -47,6 +48,12 @@ const REPLAY_WATCHDOG_MS = 10_000;
 export interface PluginConfig {
   hub: string;
   token: string;
+  /** v2 per-agent credential; when set the client uses protocol 2. */
+  credential?: string;
+  /** Codec preference; defaults to msgpack+json with a credential. */
+  codecs?: Codec[];
+  /** Rooms to join at registration (v2). */
+  rooms?: string[];
   machine: string;
   harness: string;
   /** Short `name` component (`CM_AGENT`), when configured. */
@@ -160,6 +167,9 @@ function parsePush(raw: unknown): boolean {
 interface ConfigInput {
   hub?: unknown;
   token?: unknown;
+  credential?: unknown;
+  codecs?: unknown;
+  rooms?: unknown;
   machine?: unknown;
   harness?: unknown;
   agentName?: unknown;
@@ -167,10 +177,36 @@ interface ConfigInput {
   push?: unknown;
 }
 
+function parseCodecs(raw: unknown): Codec[] | undefined {
+  const values = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const parsed = values
+    .map((value) => String(value).trim().toLowerCase())
+    .filter((value): value is Codec => value === "json" || value === "msgpack");
+  return parsed.length > 0 ? parsed : undefined;
+}
+
+function parseRooms(raw: unknown): string[] | undefined {
+  const values = Array.isArray(raw)
+    ? raw
+    : typeof raw === "string"
+      ? raw.split(",")
+      : [];
+  const parsed = values
+    .map((value) => String(value).trim())
+    .filter((value) => value.length > 0);
+  return parsed.length > 0 ? parsed : undefined;
+}
+
 function buildConfig(input: ConfigInput): PluginConfig | null {
   const hub = typeof input.hub === "string" ? input.hub.trim() : "";
   const token = typeof input.token === "string" ? input.token : "";
-  if (hub.length === 0 || token.length === 0) return null;
+  const credential =
+    typeof input.credential === "string" ? input.credential.trim() : "";
+  if (hub.length === 0 || (token.length === 0 && credential.length === 0)) return null;
 
   const machineRaw = typeof input.machine === "string" ? input.machine : "";
   const harnessRaw = typeof input.harness === "string" ? input.harness : "";
@@ -185,15 +221,23 @@ function buildConfig(input: ConfigInput): PluginConfig | null {
     sendConfirmMs: parseSendConfirmMs(input.sendConfirmMs),
     push: parsePush(input.push),
   };
+  if (credential.length > 0) config.credential = credential;
+  const codecs = parseCodecs(input.codecs);
+  if (codecs) config.codecs = codecs;
+  const rooms = parseRooms(input.rooms);
+  if (rooms) config.rooms = rooms;
   if (agentRaw.length > 0) config.agentName = sanitizeComponent(agentRaw, "agent");
   return config;
 }
 
-/** Read `CM_HUB` / `CM_TOKEN` and identity variables. Null disables the plugin. */
+/** Read `CM_HUB` / `CM_TOKEN` / `CM_CREDENTIAL` and identity variables. */
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): PluginConfig | null {
   return buildConfig({
     hub: env.CM_HUB,
     token: env.CM_TOKEN,
+    credential: env.CM_CREDENTIAL,
+    codecs: env.CM_CODEC,
+    rooms: env.CM_ROOMS,
     machine: env.CM_MACHINE,
     harness: env.CM_HARNESS,
     agentName: env.CM_AGENT,
@@ -213,6 +257,9 @@ export function configFromObject(input: unknown): PluginConfig | null {
   return buildConfig({
     hub: raw.hub,
     token: raw.token,
+    credential: raw.credential,
+    codecs: raw.codecs,
+    rooms: raw.rooms,
     machine: raw.machine,
     harness: raw.harness,
     agentName: raw.agentName,
@@ -484,6 +531,10 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
       client = clientFactory({
         hub: config.hub,
         token: config.token,
+        credential: config.credential,
+        codecs: config.codecs,
+        rooms: config.rooms,
+        session: sessionId,
         machine: config.machine,
         harness: config.harness,
         name,
