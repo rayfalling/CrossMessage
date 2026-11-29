@@ -21,6 +21,9 @@ pub enum ErrorCode {
     CredentialRevoked,
     CredentialExists,
     NotAuthorized,
+    NameTaken,
+    AgentOnline,
+    AlreadyOnline,
     Internal,
 }
 
@@ -41,6 +44,9 @@ impl ErrorCode {
             ErrorCode::CredentialRevoked => "credential_revoked",
             ErrorCode::CredentialExists => "credential_exists",
             ErrorCode::NotAuthorized => "not_authorized",
+            ErrorCode::NameTaken => "name_taken",
+            ErrorCode::AgentOnline => "agent_online",
+            ErrorCode::AlreadyOnline => "already_online",
             ErrorCode::Internal => "internal",
         }
     }
@@ -76,6 +82,12 @@ pub enum HubError {
     CredentialExists,
     #[error("not authorized")]
     NotAuthorized,
+    #[error("name already taken: {0}")]
+    NameTaken(String),
+    #[error("agent is online")]
+    AgentOnline,
+    #[error("agent is already online")]
+    AlreadyOnline,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -101,6 +113,9 @@ impl HubError {
             HubError::CredentialRevoked => ErrorCode::CredentialRevoked,
             HubError::CredentialExists => ErrorCode::CredentialExists,
             HubError::NotAuthorized => ErrorCode::NotAuthorized,
+            HubError::NameTaken(_) => ErrorCode::NameTaken,
+            HubError::AgentOnline => ErrorCode::AgentOnline,
+            HubError::AlreadyOnline => ErrorCode::AlreadyOnline,
             HubError::Internal(_) => ErrorCode::Internal,
         }
     }
@@ -122,6 +137,7 @@ impl HubError {
             | HubError::CredentialRevoked => 401,
             HubError::NotAuthorized => 403,
             HubError::CredentialExists => 409,
+            HubError::NameTaken(_) | HubError::AgentOnline | HubError::AlreadyOnline => 409,
             HubError::TooLarge => 413,
             HubError::RateLimited => 503,
             HubError::UnknownAgent(_) | HubError::NotJoined(_) => 404,

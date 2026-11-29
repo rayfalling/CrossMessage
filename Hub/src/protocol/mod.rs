@@ -84,6 +84,48 @@ pub enum ClientFrame {
     Ping {
         ts: i64,
     },
+    Rename {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        name: String,
+    },
+    Lookup {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        machine: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<i64>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RenameStatus {
+    Renamed,
+    Rejected,
+}
+
+/// One registered agent returned by lookup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LookupMatch {
+    pub id: Uuid,
+    pub address: String,
+    pub machine: String,
+    pub harness: String,
+    pub name: String,
+    pub online: bool,
+    pub wakeable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    pub last_seen: i64,
 }
 
 /// Hub -> client frames.
@@ -115,6 +157,25 @@ pub enum ServerFrame {
     },
     Pong {
         ts: i64,
+    },
+    RenameResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        status: RenameStatus,
+        changed: bool,
+        agent_id: Uuid,
+        address: String,
+        previous_address: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<crate::error::ErrorCode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    LookupResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        truncated: bool,
+        matches: Vec<LookupMatch>,
     },
     Error {
         code: crate::error::ErrorCode,

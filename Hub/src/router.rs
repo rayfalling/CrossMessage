@@ -348,7 +348,7 @@ mod tests {
 
     use crate::config::Config;
     use crate::net::ws::Outbound;
-    use crate::protocol::{AgentInfo, Codec, TextBody};
+    use crate::protocol::{AgentInfo, Codec, PROTOCOL_VERSION, TextBody};
     use crate::registry::{AgentEntry, Registry};
     use crate::rooms::Rooms;
     use crate::store::Store;
@@ -375,6 +375,8 @@ mod tests {
             Uuid::now_v7(),
             info,
             Codec::Json,
+            PROTOCOL_VERSION,
+            crate::auth::Role::Admin,
             tx,
             CancellationToken::new(),
             budget,

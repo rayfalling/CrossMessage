@@ -1,5 +1,6 @@
 //! HTTP surface: health, agent listing, WebSocket upgrade, and file transfer.
 
+pub mod agents;
 pub mod credentials;
 pub mod files;
 
@@ -23,6 +24,13 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/agents", get(agents))
+        .route("/api/agents/{agent_id}/move", post(agents::move_agent))
+        .route("/api/lookup", get(agents::lookup))
+        .route("/api/authorize/{agent_id}", post(agents::authorize))
+        .route(
+            "/api/authorize/{agent_id}/revoke",
+            post(agents::revoke_authorization),
+        )
         .route("/api/enroll", post(credentials::enroll))
         .route("/api/credentials/{agent_id}", delete(credentials::revoke))
         .route(

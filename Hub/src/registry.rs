@@ -8,6 +8,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth::Role;
 use crate::net::ws::Outbound;
 use crate::protocol::{AgentInfo, AgentStatus, AgentSummary, Codec, ServerFrame, WireFrame};
 
@@ -18,6 +19,11 @@ pub struct AgentEntry {
     pub id: Uuid,
     pub info: AgentInfo,
     pub address: String,
+    /// Negotiated protocol version (1 or 2).
+    pub protocol: u8,
+    /// Role of the credential that opened this connection, or Admin for the
+    /// legacy shared token.
+    pub role: Role,
     status: AtomicU8,
     pub last_seen: AtomicI64,
     pub codec: Codec,
@@ -37,6 +43,8 @@ impl AgentEntry {
         id: Uuid,
         info: AgentInfo,
         codec: Codec,
+        protocol: u8,
+        role: Role,
         tx: mpsc::Sender<Outbound>,
         cancel: CancellationToken,
         budget_bytes: usize,
@@ -47,6 +55,8 @@ impl AgentEntry {
             id,
             address: info.address(),
             info,
+            protocol,
+            role,
             status: AtomicU8::new(0),
             last_seen: AtomicI64::new(now),
             codec,
@@ -320,7 +330,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{AgentInfo, Body, Envelope, MsgKind, TextBody, To};
+    use crate::protocol::{AgentInfo, Body, Envelope, MsgKind, PROTOCOL_VERSION, TextBody, To};
 
     fn info() -> AgentInfo {
         AgentInfo {
@@ -344,6 +354,8 @@ mod tests {
             Uuid::now_v7(),
             info(),
             Codec::Json,
+            PROTOCOL_VERSION,
+            Role::Admin,
             tx,
             CancellationToken::new(),
             budget,
@@ -407,6 +419,8 @@ mod tests {
             id,
             info(),
             Codec::Json,
+            PROTOCOL_VERSION,
+            Role::Admin,
             tx,
             CancellationToken::new(),
             64,

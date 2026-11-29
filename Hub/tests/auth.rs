@@ -117,14 +117,15 @@ async fn static_credential_binds_to_id_and_address() -> anyhow::Result<()> {
         connect_v2(&hub, &raw, "m1", "cc", "bob", Some(bound_id), &["json"]).await?;
     assert_eq!(reconnected.id, bound_id);
 
-    // The same credential cannot claim another address.
+    // The same credential with the stable id claim may rename by reconnecting
+    // under a new address (implicit rename).
     let frame = raw_hello_exchange(&hub, hello_v2(&raw, "m1", "cc", "eve", Some(bound_id))).await?;
     match frame {
-        ServerFrame::Error { code, .. } => assert_eq!(code, ErrorCode::CredentialMismatch),
-        other => panic!("expected credential mismatch, got {other:?}"),
+        ServerFrame::Welcome { agent_id, .. } => assert_eq!(agent_id, bound_id),
+        other => panic!("expected implicit rename welcome, got {other:?}"),
     }
 
-    // A different stable id claim is also rejected.
+    // A different stable id claim is rejected.
     let other = Uuid::now_v7();
     let frame = raw_hello_exchange(&hub, hello_v2(&raw, "m1", "cc", "bob", Some(other))).await?;
     match frame {

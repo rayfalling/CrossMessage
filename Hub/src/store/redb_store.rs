@@ -72,6 +72,9 @@ pub struct AgentRecord {
     pub port: Option<u16>,
     #[serde(default)]
     pub caps: Vec<String>,
+    /// Opaque host session reference used for wake (v2).
+    #[serde(default)]
+    pub session: Option<String>,
     pub last_seen: i64,
     /// Canonical records own the address -> id mapping and are the only ones
     /// accepted by routing. Records written by older builds default to
@@ -96,6 +99,7 @@ impl AgentRecord {
             ip: info.ip.clone(),
             port: info.port,
             caps: info.caps.clone(),
+            session: info.session.clone(),
             last_seen: now_ms(),
             canonical: true,
         }
@@ -679,6 +683,43 @@ impl Store {
         })
         .await
         .context("store task panicked")?
+    }
+
+    /// Update the address metadata on an agent's credential (rename/move).
+    pub async fn update_credential_address(
+        &self,
+        agent_id: Uuid,
+        address: &str,
+    ) -> anyhow::Result<()> {
+        let address = address.to_string();
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            let hash = {
+                let index = write.open_table(AGENT_CREDENTIALS)?;
+                let Some(value) = index.get(agent_bytes(agent_id).as_slice())? else {
+                    return Ok(());
+                };
+                value.value().to_vec()
+            };
+            let mut table = write.open_table(CREDENTIALS)?;
+            let Some(value) = table.get(hash.as_slice())? else {
+                return Ok(());
+            };
+            let mut record = serde_json::from_slice::<CredentialRecord>(value.value())?;
+            record.address = Some(address);
+            let bytes = serde_json::to_vec(&record)?;
+            drop(value);
+            table.insert(hash.as_slice(), bytes.as_slice())?;
+            drop(table);
+            write.commit()?;
+            Ok(())
+        })
+        .await
+        .context("store task panicked")??;
+        Ok(())
     }
 
     /// Bind an unbound credential to an agent id and address. Refuses to

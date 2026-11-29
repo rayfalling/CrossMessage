@@ -12,13 +12,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{AuthKind, AuthMode, CredentialRecord, credential_hash};
+use crate::auth::{AuthKind, AuthMode, CredentialRecord, Role, credential_hash};
 use crate::error::{ErrorCode, HubError};
 use crate::net::ws::{Outbound, writer};
 use crate::protocol::{
-    AgentInfo, ClientFrame, Codec, Envelope, Hello, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
-    RoomAction, RoomResponseAction, ServerFrame, WireFrame, validate_agent_info,
-    validate_room_name,
+    AgentInfo, ClientFrame, Codec, Envelope, Hello, LookupMatch, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2, RenameStatus, RoomAction, RoomResponseAction, ServerFrame, WireFrame,
+    validate_agent_info, validate_room_name,
 };
 use crate::registry::AgentEntry;
 use crate::router;
@@ -58,6 +58,7 @@ pub async fn run(
         &state,
         &agent_info,
         &auth,
+        protocol,
         codec,
         conn_id,
         tx.clone(),
@@ -233,10 +234,23 @@ async fn enqueue_replay(
 /// A reconnect takes over the previous live connection: the old socket is
 /// cancelled and removed, and the new one reuses the same id and inbox. Name
 /// routing therefore never becomes ambiguous because of a reconnect.
+fn resolve_address_id(state: &AppState, address: &str) -> Uuid {
+    match state.identities.get(address).map(|entry| *entry) {
+        Some(id) => id,
+        None => {
+            let id = Uuid::now_v7();
+            state.identities.insert(address.to_string(), id);
+            id
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn resolve_and_register(
     state: &AppState,
     info: &AgentInfo,
     auth: &AuthKind,
+    protocol: u8,
     codec: Codec,
     conn_id: Uuid,
     tx: mpsc::Sender<Outbound>,
@@ -245,48 +259,67 @@ async fn resolve_and_register(
     let address = info.address();
     let _gate = state.identity_gate.lock().await;
 
-    let id = match state.identities.get(&address).map(|entry| *entry) {
-        Some(id) => id,
-        None => {
-            let id = Uuid::now_v7();
-            state.identities.insert(address.clone(), id);
-            id
-        }
+    let credential = match auth {
+        AuthKind::Credential(record) => Some(record),
+        AuthKind::Shared => None,
     };
 
-    if let AuthKind::Credential(record) = auth {
-        if let Some(bound) = record.agent_id {
+    // A bound credential owns the id; the address is mutable metadata. Only an
+    // unbound credential (first hello) falls back to the address map.
+    let id = match credential.and_then(|record| record.agent_id) {
+        Some(bound) => {
             if info.id.is_some_and(|claimed| claimed != bound) {
                 return Err(HelloFailure::new(
                     ErrorCode::CredentialMismatch,
                     "agent id does not match the credential binding",
                 ));
             }
-            if record
-                .address
-                .as_deref()
-                .is_some_and(|bound| bound != address)
+            if let Some(existing) = state.identities.get(&address).map(|entry| *entry)
+                && existing != bound
             {
-                // Rename is handled in a later v2 phase; until then an address
-                // change with the same credential is rejected rather than
-                // silently creating a second identity.
                 return Err(HelloFailure::new(
                     ErrorCode::CredentialMismatch,
-                    "address does not match the credential binding",
+                    "address is bound to another agent",
                 ));
             }
-        } else {
-            if let Err(err) = state
-                .store
-                .bind_credential(&record.hash, id, &address)
-                .await
+            bound
+        }
+        None => resolve_address_id(state, &address),
+    };
+
+    if let Some(record) = credential {
+        if let Some(bound) = record.agent_id {
+            if let Some(bound_address) = record.address.as_deref()
+                && bound_address != address
             {
-                tracing::error!(%err, "failed to bind credential");
-                return Err(HelloFailure::new(
-                    ErrorCode::Internal,
-                    "failed to bind credential",
-                ));
+                // The stable-id claim is what makes a rename across reconnect
+                // safe. Without it, an address change is rejected.
+                if info.id != Some(bound) {
+                    return Err(HelloFailure::new(
+                        ErrorCode::CredentialMismatch,
+                        "address does not match the credential binding",
+                    ));
+                }
+                state.identities.remove(bound_address);
+                state.identities.insert(address.clone(), id);
+                if let Err(err) = state.store.update_credential_address(id, &address).await {
+                    tracing::error!(%err, "failed to update credential address");
+                    return Err(HelloFailure::new(
+                        ErrorCode::Internal,
+                        "failed to update credential address",
+                    ));
+                }
             }
+        } else if let Err(err) = state
+            .store
+            .bind_credential(&record.hash, id, &address)
+            .await
+        {
+            tracing::error!(%err, "failed to bind credential");
+            return Err(HelloFailure::new(
+                ErrorCode::Internal,
+                "failed to bind credential",
+            ));
         }
     }
 
@@ -298,11 +331,17 @@ async fn resolve_and_register(
         );
     }
 
+    let role = match auth {
+        AuthKind::Shared => Role::Admin,
+        AuthKind::Credential(record) => record.role,
+    };
     let entry = Arc::new(AgentEntry::new(
         conn_id,
         id,
         info.clone(),
         codec,
+        protocol,
+        role,
         tx,
         cancel,
         state.cfg.outbound_queue_bytes,
@@ -595,6 +634,25 @@ async fn handle_frame(state: &Arc<AppState>, entry: &Arc<AgentEntry>, frame: Cli
             send_frame(entry, &ServerFrame::Pong { ts });
             true
         }
+        ClientFrame::Rename { request_id, name } => {
+            handle_rename(state, entry, request_id, name).await;
+            true
+        }
+        ClientFrame::Lookup {
+            request_id,
+            name,
+            machine,
+            harness,
+            limit,
+            since,
+            until,
+        } => {
+            handle_lookup(
+                state, entry, request_id, name, machine, harness, limit, since, until,
+            )
+            .await;
+            true
+        }
         ClientFrame::Status { status } => {
             entry.set_status(status);
             broadcast_presence(state);
@@ -757,6 +815,225 @@ async fn handle_frame(state: &Arc<AppState>, entry: &Arc<AgentEntry>, frame: Cli
             true
         }
     }
+}
+
+async fn handle_rename(
+    state: &Arc<AppState>,
+    entry: &Arc<AgentEntry>,
+    request_id: Option<String>,
+    name: String,
+) {
+    if entry.protocol < PROTOCOL_VERSION_V2 {
+        send_error(
+            entry,
+            HubError::InvalidFrame("rename requires protocol 2".to_string()),
+        );
+        return;
+    }
+
+    let mut info = entry.info.clone();
+    if info.name == name {
+        send_frame(
+            entry,
+            &ServerFrame::RenameResult {
+                request_id,
+                status: RenameStatus::Renamed,
+                changed: false,
+                agent_id: entry.id,
+                address: entry.address.clone(),
+                previous_address: entry.address.clone(),
+                code: None,
+                message: None,
+            },
+        );
+        return;
+    }
+    info.name = name;
+    if let Err(message) = validate_agent_info(&info) {
+        send_rename_rejected(entry, request_id, ErrorCode::InvalidFrame, message);
+        return;
+    }
+
+    let previous_address = entry.address.clone();
+    let address = info.address();
+    let outcome = {
+        let _gate = state.identity_gate.lock().await;
+        if let Some(existing) = state.identities.get(&address).map(|entry| *entry)
+            && existing != entry.id
+        {
+            Err(HubError::NameTaken(address.clone()))
+        } else {
+            state.identities.remove(&previous_address);
+            state.identities.insert(address.clone(), entry.id);
+            let record = AgentRecord::from_info(entry.id, &info);
+            let stored = state
+                .store
+                .remember_agent(record)
+                .await
+                .map_err(|err| HubError::Internal(err.to_string()));
+            let updated = state
+                .store
+                .update_credential_address(entry.id, &address)
+                .await
+                .map_err(|err| HubError::Internal(err.to_string()));
+            match (stored, updated) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(err), _) | (_, Err(err)) => Err(err),
+            }
+        }
+    };
+
+    match outcome {
+        Ok(()) => {
+            state
+                .store
+                .audit(
+                    "agent_rename",
+                    serde_json::json!({
+                        "agent_id": entry.id,
+                        "previous_address": previous_address,
+                        "address": address,
+                    }),
+                )
+                .await;
+            // The live entry keeps its old cached address; close after the
+            // result so the adapter reconnects with the stable id and the new
+            // name (or the connection takes over naturally).
+            send_frame_closing(
+                entry,
+                &ServerFrame::RenameResult {
+                    request_id,
+                    status: RenameStatus::Renamed,
+                    changed: true,
+                    agent_id: entry.id,
+                    address,
+                    previous_address,
+                    code: None,
+                    message: None,
+                },
+            );
+        }
+        Err(err) => {
+            send_rename_rejected(entry, request_id, err.code(), err.public_message());
+        }
+    }
+}
+
+fn send_rename_rejected(
+    entry: &AgentEntry,
+    request_id: Option<String>,
+    code: ErrorCode,
+    message: String,
+) {
+    send_frame(
+        entry,
+        &ServerFrame::RenameResult {
+            request_id,
+            status: RenameStatus::Rejected,
+            changed: false,
+            agent_id: entry.id,
+            address: entry.address.clone(),
+            previous_address: entry.address.clone(),
+            code: Some(code),
+            message: Some(message),
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_lookup(
+    state: &Arc<AppState>,
+    entry: &Arc<AgentEntry>,
+    request_id: Option<String>,
+    name: String,
+    machine: Option<String>,
+    harness: Option<String>,
+    limit: Option<usize>,
+    since: Option<i64>,
+    until: Option<i64>,
+) {
+    if entry.protocol < PROTOCOL_VERSION_V2 {
+        send_error(
+            entry,
+            HubError::InvalidFrame("lookup requires protocol 2".to_string()),
+        );
+        return;
+    }
+    let authorized = match entry.role {
+        Role::Admin | Role::Host => true,
+        Role::Agent => match state.store.authorization_for(entry.id).await {
+            Ok(Some(record)) => record.is_active(),
+            Ok(None) => false,
+            Err(err) => {
+                tracing::error!(%err, "failed to check authorization");
+                false
+            }
+        },
+    };
+    if !authorized {
+        send_error(entry, HubError::NotAuthorized);
+        return;
+    }
+
+    let mut probe = entry.info.clone();
+    probe.name = name.clone();
+    if let Err(message) = validate_agent_info(&probe) {
+        send_error(entry, HubError::InvalidFrame(message));
+        return;
+    }
+
+    let records = match state.store.all_agent_records().await {
+        Ok(records) => records,
+        Err(err) => {
+            tracing::error!(%err, "failed to load agent records for lookup");
+            send_error(entry, HubError::Internal(err.to_string()));
+            return;
+        }
+    };
+    let limit = limit.unwrap_or(3).clamp(1, 100);
+    let mut matches: Vec<LookupMatch> = records
+        .into_iter()
+        .filter(|record| record.canonical)
+        .filter(|record| record.name == name)
+        .filter(|record| machine.as_deref().is_none_or(|m| record.machine == m))
+        .filter(|record| harness.as_deref().is_none_or(|h| record.harness == h))
+        .filter(|record| since.is_none_or(|since| record.last_seen >= since))
+        .filter(|record| until.is_none_or(|until| record.last_seen <= until))
+        .map(|record| LookupMatch {
+            online: state.registry.get(record.id).is_some(),
+            id: record.id,
+            address: record.address,
+            machine: record.machine,
+            harness: record.harness,
+            name: record.name,
+            wakeable: false,
+            host: None,
+            last_seen: record.last_seen,
+        })
+        .collect();
+    matches.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.id.cmp(&b.id)));
+    let truncated = matches.len() > limit;
+    matches.truncate(limit);
+
+    send_frame(
+        entry,
+        &ServerFrame::LookupResult {
+            request_id,
+            truncated,
+            matches,
+        },
+    );
+}
+
+fn send_frame_closing(entry: &AgentEntry, frame: &ServerFrame) -> bool {
+    let Ok(wire) = WireFrame::new(entry.codec, frame) else {
+        return false;
+    };
+    if entry.tx.try_send(Outbound::closing_frame(wire)).is_err() {
+        entry.cancel.cancel();
+        return false;
+    }
+    true
 }
 
 fn member_names(state: &AppState, room: &str) -> Vec<String> {

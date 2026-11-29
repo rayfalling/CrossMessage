@@ -213,6 +213,7 @@ async fn non_canonical_agent_records_are_not_routable() -> anyhow::Result<()> {
         ip: None,
         port: None,
         caps: Vec::new(),
+        session: None,
         last_seen: 0,
         canonical: false,
     };
