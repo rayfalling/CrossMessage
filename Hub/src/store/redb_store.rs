@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use crate::auth::{AuthorizationRecord, CredentialRecord};
 use crate::error::HubError;
-use crate::protocol::{AgentInfo, Envelope, RoomAck};
+use crate::protocol::{AgentInfo, Envelope, RoomAck, SendStatus, To};
 use crate::store::jsonl;
 use crate::util::now_ms;
 
@@ -36,8 +36,9 @@ const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const CREDENTIALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("credentials");
 const AGENT_CREDENTIALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("agent_credentials");
 const AUTHORIZATIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("authorizations");
+const SEND_RESULTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("send_results");
 
-const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 11] = [
+const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 12] = [
     AGENTS,
     INBOX,
     INBOX_BY_ID,
@@ -49,6 +50,7 @@ const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 11] =
     CREDENTIALS,
     AGENT_CREDENTIALS,
     AUTHORIZATIONS,
+    SEND_RESULTS,
 ];
 
 /// One-time marker for building the `agent_rooms` index from legacy cursors.
@@ -104,6 +106,27 @@ impl AgentRecord {
             canonical: true,
         }
     }
+}
+
+/// Cached positive/negative send outcome for `(agent_id, request_id)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SendResultRecord {
+    pub agent_id: Uuid,
+    pub request_id: String,
+    /// SHA-256 of the serialized `IncomingMessage`, hex.
+    pub payload_hash: String,
+    pub status: SendStatus,
+    #[serde(default)]
+    pub envelope_id: Option<Uuid>,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub to: Option<To>,
+    #[serde(default)]
+    pub code: Option<crate::error::ErrorCode>,
+    #[serde(default)]
+    pub message: Option<String>,
+    pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,6 +244,15 @@ fn agent_room_prefix(agent: Uuid) -> Vec<u8> {
 fn agent_room_key(agent: Uuid, room: &str) -> Vec<u8> {
     let mut key = agent_room_prefix(agent);
     key.extend_from_slice(room.as_bytes());
+    key
+}
+
+/// Key for a cached send result: agent id + NUL + raw request id.
+fn send_result_key(agent: Uuid, request_id: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(17 + request_id.len());
+    key.extend_from_slice(&agent_bytes(agent));
+    key.push(0);
+    key.extend_from_slice(request_id.as_bytes());
     key
 }
 
@@ -897,19 +929,98 @@ impl Store {
             let write = db.begin_write()?;
             let mut found = false;
             {
-                let table = write.open_table(AUTHORIZATIONS)?;
-                if let Some(value) = table.get(agent_bytes(agent_id).as_slice())? {
-                    let mut record = serde_json::from_slice::<AuthorizationRecord>(value.value())?;
-                    record.revoked_at = Some(now_ms());
-                    let bytes = serde_json::to_vec(&record)?;
-                    drop(value);
-                    let mut table = write.open_table(AUTHORIZATIONS)?;
+                let mut table = write.open_table(AUTHORIZATIONS)?;
+                let updated = match table.get(agent_bytes(agent_id).as_slice())? {
+                    Some(value) => {
+                        let mut record =
+                            serde_json::from_slice::<AuthorizationRecord>(value.value())?;
+                        record.revoked_at = Some(now_ms());
+                        Some(serde_json::to_vec(&record)?)
+                    }
+                    None => None,
+                };
+                if let Some(bytes) = updated {
                     table.insert(agent_bytes(agent_id).as_slice(), bytes.as_slice())?;
                     found = true;
                 }
             }
             write.commit()?;
             Ok(found)
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    pub async fn get_send_result(
+        &self,
+        agent_id: Uuid,
+        request_id: &str,
+    ) -> anyhow::Result<Option<SendResultRecord>> {
+        let key = send_result_key(agent_id, request_id);
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<SendResultRecord>> {
+            let read = db.begin_read()?;
+            let table = read.open_table(SEND_RESULTS)?;
+            let Some(value) = table.get(key.as_slice())? else {
+                return Ok(None);
+            };
+            Ok(Some(serde_json::from_slice(value.value())?))
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    pub async fn put_send_result(&self, record: SendResultRecord) -> anyhow::Result<()> {
+        let key = send_result_key(record.agent_id, &record.request_id);
+        let bytes = serde_json::to_vec(&record)?;
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(SEND_RESULTS)?;
+                table.insert(key.as_slice(), bytes.as_slice())?;
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+        .context("store task panicked")??;
+        Ok(())
+    }
+
+    /// Delete cached send results older than `cutoff` epoch milliseconds.
+    pub async fn sweep_send_results(&self, cutoff: i64) -> anyhow::Result<usize> {
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let doomed = {
+                let read = db.begin_read()?;
+                let table = read.open_table(SEND_RESULTS)?;
+                let mut keys = Vec::new();
+                for entry in table.iter()? {
+                    let (key, value) = entry?;
+                    let record = serde_json::from_slice::<SendResultRecord>(value.value())?;
+                    if record.created_at < cutoff {
+                        keys.push(key.value().to_vec());
+                    }
+                }
+                keys
+            };
+            if doomed.is_empty() {
+                return Ok(0);
+            }
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(SEND_RESULTS)?;
+                for key in &doomed {
+                    table.remove(key.as_slice())?;
+                }
+            }
+            write.commit()?;
+            Ok(doomed.len())
         })
         .await
         .context("store task panicked")?

@@ -11,18 +11,20 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use sha2::{Digest, Sha256};
+
 use crate::AppState;
 use crate::auth::{AuthKind, AuthMode, CredentialRecord, Role, credential_hash};
 use crate::error::{ErrorCode, HubError};
 use crate::net::ws::{Outbound, writer};
 use crate::protocol::{
-    AgentInfo, ClientFrame, Codec, Envelope, Hello, LookupMatch, PROTOCOL_VERSION,
-    PROTOCOL_VERSION_V2, RenameStatus, RoomAction, RoomResponseAction, ServerFrame, WireFrame,
-    validate_agent_info, validate_room_name,
+    AgentInfo, ClientFrame, Codec, Envelope, Hello, IncomingMessage, LookupMatch, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2, RenameStatus, RoomAction, RoomResponseAction, SendStatus, ServerFrame,
+    WireFrame, validate_agent_info, validate_room_name,
 };
 use crate::registry::AgentEntry;
 use crate::router;
-use crate::store::AgentRecord;
+use crate::store::{AgentRecord, SendResultRecord};
 use crate::util::{ct_eq_str, now_ms};
 
 pub async fn run(
@@ -658,13 +660,8 @@ async fn handle_frame(state: &Arc<AppState>, entry: &Arc<AgentEntry>, frame: Cli
             broadcast_presence(state);
             true
         }
-        ClientFrame::Send { msg } => {
-            if let Err(err) = router::route(state, entry, msg).await {
-                if matches!(err, HubError::Internal(_)) {
-                    tracing::error!(agent = %entry.address, %err, "send failed");
-                }
-                send_error(entry, err);
-            }
+        ClientFrame::Send { request_id, msg } => {
+            handle_send(state, entry, request_id, msg).await;
             true
         }
         ClientFrame::Ack { ids, rooms } => {
@@ -814,6 +811,131 @@ async fn handle_frame(state: &Arc<AppState>, entry: &Arc<AgentEntry>, frame: Cli
             }
             true
         }
+    }
+}
+
+async fn handle_send(
+    state: &Arc<AppState>,
+    entry: &Arc<AgentEntry>,
+    request_id: Option<String>,
+    msg: IncomingMessage,
+) {
+    let Some(request_id) = request_id else {
+        if let Err(err) = router::route(state, entry, msg).await {
+            if matches!(err, HubError::Internal(_)) {
+                tracing::error!(agent = %entry.address, %err, "send failed");
+            }
+            send_error(entry, err);
+        }
+        return;
+    };
+
+    let length = request_id.chars().count();
+    if !(1..=64).contains(&length) || request_id.chars().any(char::is_control) {
+        send_error(
+            entry,
+            HubError::InvalidFrame("request_id must be 1..=64 characters without controls".into()),
+        );
+        return;
+    }
+
+    let payload_hash = match serde_json::to_vec(&msg) {
+        Ok(bytes) => {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            hex::encode(hasher.finalize())
+        }
+        Err(err) => {
+            tracing::error!(%err, "failed to hash send payload");
+            send_error(
+                entry,
+                HubError::Internal("send payload hashing failed".into()),
+            );
+            return;
+        }
+    };
+    let now = now_ms();
+    let ttl = state.cfg.send_result_ttl.as_millis() as i64;
+
+    match state.store.get_send_result(entry.id, &request_id).await {
+        Ok(Some(cached)) if cached.created_at.saturating_add(ttl) > now => {
+            if cached.payload_hash != payload_hash {
+                send_frame(
+                    entry,
+                    &ServerFrame::SendResult {
+                        request_id: Some(request_id),
+                        status: SendStatus::Rejected,
+                        envelope_id: None,
+                        seq: None,
+                        to: Some(msg.to.clone()),
+                        code: Some(ErrorCode::RequestIdReused),
+                        message: Some("request_id reused with a different payload".into()),
+                    },
+                );
+            } else {
+                send_frame(entry, &send_result_frame(&cached));
+            }
+            return;
+        }
+        Ok(_) => {}
+        Err(err) => {
+            tracing::warn!(%err, "failed to read cached send result");
+        }
+    }
+
+    let to = msg.to.clone();
+    match router::route(state, entry, msg).await {
+        Ok(outcome) => {
+            let record = SendResultRecord {
+                agent_id: entry.id,
+                request_id,
+                payload_hash,
+                status: SendStatus::Accepted,
+                envelope_id: Some(outcome.envelope_id),
+                seq: Some(outcome.seq),
+                to: Some(outcome.to),
+                code: None,
+                message: None,
+                created_at: now,
+            };
+            if let Err(err) = state.store.put_send_result(record.clone()).await {
+                tracing::warn!(%err, "failed to cache send result");
+            }
+            send_frame(entry, &send_result_frame(&record));
+        }
+        Err(err) => {
+            if matches!(err, HubError::Internal(_)) {
+                tracing::error!(agent = %entry.address, %err, "send failed");
+            }
+            let record = SendResultRecord {
+                agent_id: entry.id,
+                request_id,
+                payload_hash,
+                status: SendStatus::Rejected,
+                envelope_id: None,
+                seq: None,
+                to: Some(to),
+                code: Some(err.code()),
+                message: Some(err.public_message()),
+                created_at: now,
+            };
+            if let Err(store_err) = state.store.put_send_result(record.clone()).await {
+                tracing::warn!(%store_err, "failed to cache rejected send result");
+            }
+            send_frame(entry, &send_result_frame(&record));
+        }
+    }
+}
+
+fn send_result_frame(record: &SendResultRecord) -> ServerFrame {
+    ServerFrame::SendResult {
+        request_id: Some(record.request_id.clone()),
+        status: record.status,
+        envelope_id: record.envelope_id,
+        seq: record.seq,
+        to: record.to.clone(),
+        code: record.code,
+        message: record.message.clone(),
     }
 }
 

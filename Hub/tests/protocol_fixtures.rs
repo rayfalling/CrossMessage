@@ -31,7 +31,7 @@ fn hello_fixture_parses() {
 fn send_direct_fixture_parses() {
     let frame = parse_client(include_str!("../../protocol/fixtures/send-direct.json"));
     match frame {
-        ClientFrame::Send { msg } => {
+        ClientFrame::Send { msg, .. } => {
             assert!(msg.ack_required);
             match msg.to {
                 To::Agent {

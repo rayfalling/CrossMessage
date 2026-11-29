@@ -66,6 +66,8 @@ pub enum RoomResponseAction {
 pub enum ClientFrame {
     Hello(Hello),
     Send {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
         msg: IncomingMessage,
     },
     Ack {
@@ -110,6 +112,13 @@ pub enum ClientFrame {
 #[serde(rename_all = "lowercase")]
 pub enum RenameStatus {
     Renamed,
+    Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendStatus {
+    Accepted,
     Rejected,
 }
 
@@ -176,6 +185,21 @@ pub enum ServerFrame {
         request_id: Option<String>,
         truncated: bool,
         matches: Vec<LookupMatch>,
+    },
+    SendResult {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        status: SendStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        envelope_id: Option<Uuid>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<To>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        code: Option<crate::error::ErrorCode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
     },
     Error {
         code: crate::error::ErrorCode,

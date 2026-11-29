@@ -18,11 +18,18 @@ enum Target {
     Offline(Uuid),
 }
 
+/// Result of an accepted send, used to build a positive `send_result`.
+pub struct SendOutcome {
+    pub envelope_id: Uuid,
+    pub seq: u64,
+    pub to: To,
+}
+
 pub async fn route(
     state: &AppState,
     sender: &AgentEntry,
     incoming: IncomingMessage,
-) -> Result<(), HubError> {
+) -> Result<SendOutcome, HubError> {
     validate_incoming(&incoming)?;
 
     // A file name is presentation metadata, never a path. Sanitize before it
@@ -61,6 +68,8 @@ pub async fn route(
                 ack_required: false,
                 ..envelope
             };
+            let to = envelope.to.clone();
+            let envelope_id = envelope.id;
             state
                 .registry
                 .broadcast_except(&ServerFrame::Msg { msg: envelope }, Some(sender.id));
@@ -75,7 +84,11 @@ pub async fn route(
                     }),
                 )
                 .await;
-            Ok(())
+            Ok(SendOutcome {
+                envelope_id,
+                seq: 0,
+                to,
+            })
         }
     }
 }
@@ -158,7 +171,7 @@ async fn route_direct(
     state: &AppState,
     sender: &AgentEntry,
     envelope: Envelope,
-) -> Result<(), HubError> {
+) -> Result<SendOutcome, HubError> {
     let target = match &envelope.to {
         To::Agent {
             id: Some(id),
@@ -202,6 +215,11 @@ async fn route_direct(
                 .put_direct(recipient.id, envelope)
                 .await
                 .map_err(|e| internal("store direct message", e))?;
+            let outcome = SendOutcome {
+                envelope_id: stored.id,
+                seq: stored.seq,
+                to: stored.to.clone(),
+            };
             let frame = ServerFrame::Msg {
                 msg: stored.clone(),
             };
@@ -231,6 +249,7 @@ async fn route_direct(
                     }),
                 )
                 .await;
+            Ok(outcome)
         }
         Target::Offline(id) => {
             if envelope.ack_required {
@@ -239,6 +258,11 @@ async fn route_direct(
                     .put_direct(id, envelope)
                     .await
                     .map_err(|e| internal("store direct message", e))?;
+                let outcome = SendOutcome {
+                    envelope_id: stored.id,
+                    seq: stored.seq,
+                    to: stored.to.clone(),
+                };
                 state
                     .store
                     .audit(
@@ -252,7 +276,13 @@ async fn route_direct(
                         }),
                     )
                     .await;
+                Ok(outcome)
             } else {
+                let outcome = SendOutcome {
+                    envelope_id: envelope.id,
+                    seq: 0,
+                    to: envelope.to.clone(),
+                };
                 state
                     .store
                     .audit(
@@ -263,10 +293,10 @@ async fn route_direct(
                         }),
                     )
                     .await;
+                Ok(outcome)
             }
         }
     }
-    Ok(())
 }
 
 async fn route_room(
@@ -274,7 +304,7 @@ async fn route_room(
     sender: &AgentEntry,
     envelope: Envelope,
     room: &str,
-) -> Result<(), HubError> {
+) -> Result<SendOutcome, HubError> {
     if !state.rooms.is_member(room, sender.id) {
         return Err(HubError::NotJoined(room.to_string()));
     }
@@ -327,7 +357,11 @@ async fn route_room(
             }),
         )
         .await;
-    Ok(())
+    Ok(SendOutcome {
+        envelope_id: stored.id,
+        seq: stored.seq,
+        to: stored.to.clone(),
+    })
 }
 
 fn internal(what: &str, err: anyhow::Error) -> HubError {

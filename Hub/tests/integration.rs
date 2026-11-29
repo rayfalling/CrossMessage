@@ -180,7 +180,12 @@ async fn room_fanout_and_cursor_replay() -> anyhow::Result<()> {
     );
     let mut room_send = room_send;
     room_send.ack_required = false;
-    alice.send(&ClientFrame::Send { msg: room_send }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: room_send,
+        })
+        .await?;
 
     let room_message = bob.next_message().await?;
     assert_eq!(
@@ -310,7 +315,12 @@ async fn broadcast_is_online_only_and_never_replayed() -> anyhow::Result<()> {
     wait_offline(&hub, carol_id).await;
 
     let msg = IncomingMessage::text(To::Broadcast, "all hands");
-    alice.send(&ClientFrame::Send { msg }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg,
+        })
+        .await?;
 
     let seen = bob.next_message().await?;
     assert_eq!(
@@ -724,7 +734,12 @@ async fn reconnect_takes_over_and_preserves_inbox() -> anyhow::Result<()> {
         },
         "hello bob",
     );
-    alice.send(&ClientFrame::Send { msg: by_name }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: by_name,
+        })
+        .await?;
     let delivered = bob.next_message().await?;
     assert_eq!(
         delivered.body,
@@ -748,6 +763,7 @@ async fn reconnect_takes_over_and_preserves_inbox() -> anyhow::Result<()> {
     // Name routing is no longer ambiguous after the takeover.
     alice
         .send(&ClientFrame::Send {
+            request_id: None,
             msg: IncomingMessage::text(
                 To::Agent {
                     id: None,
@@ -772,7 +788,12 @@ async fn reconnect_takes_over_and_preserves_inbox() -> anyhow::Result<()> {
         },
         "nobody",
     );
-    alice.send(&ClientFrame::Send { msg: unknown }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: unknown,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::UnknownAgent);
 
     alice.send_to_room("not-joined", "hello").await?;
@@ -802,11 +823,21 @@ async fn kind_and_body_must_agree() -> anyhow::Result<()> {
             text: "not a file".to_string(),
         }),
     );
-    alice.send(&ClientFrame::Send { msg: bad }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: bad,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::InvalidFrame);
 
     let bad = message(To::Broadcast, MsgKind::Text, file_body.clone());
-    alice.send(&ClientFrame::Send { msg: bad }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: bad,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::InvalidFrame);
 
     // file_id and sha256 both identify the content and must match.
@@ -817,7 +848,12 @@ async fn kind_and_body_must_agree() -> anyhow::Result<()> {
         sha256: "b".repeat(64),
     });
     let bad = message(To::Broadcast, MsgKind::File, mismatched);
-    alice.send(&ClientFrame::Send { msg: bad }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: bad,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::InvalidFrame);
 
     // Matching kind and body is accepted; a direct-to-self message proves it.
@@ -829,7 +865,12 @@ async fn kind_and_body_must_agree() -> anyhow::Result<()> {
         MsgKind::File,
         file_body,
     );
-    alice.send(&ClientFrame::Send { msg: good }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: good,
+        })
+        .await?;
     let received = alice.next_message().await?;
     assert_eq!(received.kind, MsgKind::File);
     match received.body {
@@ -860,7 +901,12 @@ async fn agent_name_targets_require_full_address() -> anyhow::Result<()> {
         },
         "short name",
     );
-    alice.send(&ClientFrame::Send { msg: short }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: short,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::InvalidFrame);
 
     let two_segments = IncomingMessage::text(
@@ -870,7 +916,12 @@ async fn agent_name_targets_require_full_address() -> anyhow::Result<()> {
         },
         "two segments",
     );
-    alice.send(&ClientFrame::Send { msg: two_segments }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: two_segments,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::InvalidFrame);
 
     // Address matching is exact and case-sensitive.
@@ -881,7 +932,12 @@ async fn agent_name_targets_require_full_address() -> anyhow::Result<()> {
         },
         "wrong case",
     );
-    alice.send(&ClientFrame::Send { msg: wrong_case }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: wrong_case,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::UnknownAgent);
 
     let unknown = IncomingMessage::text(
@@ -891,7 +947,12 @@ async fn agent_name_targets_require_full_address() -> anyhow::Result<()> {
         },
         "unknown",
     );
-    alice.send(&ClientFrame::Send { msg: unknown }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: unknown,
+        })
+        .await?;
     assert_eq!(alice.next_error().await?, ErrorCode::UnknownAgent);
 
     let exact = IncomingMessage::text(
@@ -901,7 +962,12 @@ async fn agent_name_targets_require_full_address() -> anyhow::Result<()> {
         },
         "full address",
     );
-    alice.send(&ClientFrame::Send { msg: exact }).await?;
+    alice
+        .send(&ClientFrame::Send {
+            request_id: None,
+            msg: exact,
+        })
+        .await?;
     let delivered = bob.next_message().await?;
     assert_eq!(
         delivered.body,

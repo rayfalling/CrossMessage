@@ -24,6 +24,7 @@ pub enum ErrorCode {
     NameTaken,
     AgentOnline,
     AlreadyOnline,
+    RequestIdReused,
     Internal,
 }
 
@@ -47,6 +48,7 @@ impl ErrorCode {
             ErrorCode::NameTaken => "name_taken",
             ErrorCode::AgentOnline => "agent_online",
             ErrorCode::AlreadyOnline => "already_online",
+            ErrorCode::RequestIdReused => "request_id_reused",
             ErrorCode::Internal => "internal",
         }
     }

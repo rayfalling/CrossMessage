@@ -3,4 +3,4 @@
 pub mod jsonl;
 pub mod redb_store;
 
-pub use redb_store::{AgentRecord, FileMeta, Store};
+pub use redb_store::{AgentRecord, FileMeta, SendResultRecord, Store};

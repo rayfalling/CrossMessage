@@ -370,7 +370,11 @@ impl Client {
             },
             text,
         );
-        self.send(&ClientFrame::Send { msg }).await
+        self.send(&ClientFrame::Send {
+            request_id: None,
+            msg,
+        })
+        .await
     }
 
     pub async fn send_to_room(&mut self, room: &str, text: &str) -> anyhow::Result<()> {
@@ -380,7 +384,11 @@ impl Client {
             },
             text,
         );
-        self.send(&ClientFrame::Send { msg }).await
+        self.send(&ClientFrame::Send {
+            request_id: None,
+            msg,
+        })
+        .await
     }
 
     pub async fn ping(&mut self, ts: i64) -> anyhow::Result<()> {

@@ -37,6 +37,7 @@ hello_timeout_ms = 10000         # first frame must arrive within 10 s
 outbound_queue = 256             # frames buffered per connection
 outbound_queue_bytes = 8388608   # encoded bytes buffered per connection (>= max_message_bytes + 64 KiB)
 max_connections = 1024           # concurrent WebSocket connections
+send_result_ttl_ms = 600000      # reuse a cached positive send result for 10 minutes
 
 [heartbeat]
 interval_ms = 15000              # server sweep upper bound; actual = min(interval, 5 s, timeout/2)

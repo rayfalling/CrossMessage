@@ -42,6 +42,10 @@ pub async fn run(state: Arc<AppState>) {
                     Ok(_) => {}
                     Err(err) => tracing::warn!(%err, "retention sweep failed"),
                 }
+                let cutoff = now.saturating_sub(cfg.send_result_ttl.as_millis() as i64);
+                if let Err(err) = state.store.sweep_send_results(cutoff).await {
+                    tracing::warn!(%err, "send result sweep failed");
+                }
             }
         }
     }

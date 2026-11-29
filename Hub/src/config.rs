@@ -50,6 +50,8 @@ pub struct Config {
     pub max_inbox_per_agent: usize,
     pub room_history_max: usize,
     pub file_ttl: Duration,
+    /// How long a cached `(agent_id, request_id)` send result is reusable.
+    pub send_result_ttl: Duration,
 }
 
 impl Default for Config {
@@ -74,6 +76,7 @@ impl Default for Config {
             max_inbox_per_agent: 10_000,
             room_history_max: 10_000,
             file_ttl: Duration::from_millis(2_592_000_000),
+            send_result_ttl: Duration::from_millis(600_000),
         }
     }
 }
@@ -140,6 +143,7 @@ struct LimitsSection {
     outbound_queue: Option<usize>,
     outbound_queue_bytes: Option<usize>,
     max_connections: Option<usize>,
+    send_result_ttl_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -228,6 +232,9 @@ impl Config {
         }
         if let Some(v) = file.limits.max_connections {
             self.max_connections = v;
+        }
+        if let Some(v) = file.limits.send_result_ttl_ms {
+            self.send_result_ttl = Duration::from_millis(v);
         }
         if let Some(v) = file.heartbeat.interval_ms {
             self.heartbeat_interval = Duration::from_millis(v);
@@ -389,6 +396,12 @@ impl Config {
         }
         if self.file_ttl.as_millis() > MAX_RETENTION_MS {
             bail!("retention.file_ttl_ms must be at most 365 days");
+        }
+        if self.send_result_ttl.is_zero() {
+            bail!("limits.send_result_ttl_ms must be greater than zero");
+        }
+        if self.send_result_ttl.as_millis() > MAX_RETENTION_MS {
+            bail!("limits.send_result_ttl_ms must be at most 365 days");
         }
         Ok(())
     }
