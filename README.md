@@ -140,7 +140,7 @@ See [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml) �
 
 ### End-to-end walkthrough
 
-[`examples/two-agents.md`](examples/two-agents.md) walks through a Windows <-> macOS/Linux setup: Hub, one adapter on each machine, direct messages in both directions, a room, and a file transfer with hash verification. On the Claude Code side, messages arrive through the inbox-socket push, so a direct message can start a turn without a prompt; `cm_inbox` remains available for peeking and for sessions running with the hook fallback.
+[`examples/two-agents.md`](examples/two-agents.md) walks through a Windows <-> macOS/Linux setup: Hub, one adapter on each machine, direct messages in both directions, a room, and a file transfer with hash verification. On the Claude Code side, messages arrive through the inbox-socket push, so a direct message can start a turn without a prompt; `cm_inbox` remains available for peeking and for sessions running with the hook fallback. The walkthrough was run end-to-end on 2026-11-29 with Claude Code on Windows and Linux; see the validation record in that file.
 
 ## Protocol summary
 
@@ -164,7 +164,8 @@ Details — message shapes, framing, `expires_at` (i64 ms), and the `codecs` fie
 - [x] Claude Code adapter (Python MCP server + `UserPromptSubmit`/`Stop` hooks) — implemented
 - [x] Claude Code active push through the session inbox socket (`CM_PUSH`) — implemented
 - [x] DeepSeek Harness adapter (TypeScript Cordis plugin) — implemented
-- [ ] Two-machine validation (Windows <-> macOS/Linux) — pending
+- [x] Two-machine validation (Windows <-> Linux, Claude Code on both ends, reverse SSH tunnel) — completed 2026-11-29
+- [ ] DSH-side two-machine validation — pending (the 2026-11-29 run covered Claude Code only)
 
 ## Security
 

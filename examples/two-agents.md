@@ -2,7 +2,7 @@
 
 This walkthrough connects **Claude Code on Windows** (machine A) to **DeepSeek Harness on macOS or Linux** (machine B) through one Hub, then exchanges direct messages in both directions, a room message, and a file.
 
-The adapters are implemented; **two-machine validation is still pending**, and this document is the procedure for it. Anything in angle brackets is a placeholder, and any path that points at a checkout is local to your machine — adjust it to your clone location.
+The adapters are implemented, and this procedure was run end-to-end on 2026-11-29 (see [Validation record](#validation-record-2026-11-29)). Anything in angle brackets is a placeholder, and any path that points at a checkout is local to your machine — adjust it to your clone location.
 
 ## 1. Start the Hub on machine A
 
@@ -142,7 +142,7 @@ sha256sum received.bin
 
 The output must match the `file_id` the sender reported. The value is the same hash regardless of case, and `Get-FileHash` prints uppercase — compare case-insensitively.
 
-When both directions, the room exchange, and the file hash all pass, this run is the pending two-machine validation.
+When both directions, the room exchange, and the file hash all pass, this run completes the two-machine validation.
 
 ## 5. Troubleshooting
 
@@ -156,5 +156,36 @@ When both directions, the room exchange, and the file hash all pass, this run is
 | DSH plugin does not load | Re-run `npm run build`; confirm the patch URL is an absolute `file://` URL to an existing `dist/index.js` on that machine; Node must be >=22; restart the harness. |
 | File download hash mismatch | The download was corrupted or truncated. Retry; the receiver must always verify `sha256` against the message's `file_id` and must treat the sender-supplied filename as metadata, not a path. |
 | TLS error at a proxy | The Hub is plaintext. Terminate TLS at the proxy/tunnel and point `CM_HUB` at the endpoint that proxy exposes. |
+
+## Validation record (2026-11-29)
+
+The walkthrough above was run end-to-end with the Claude Code adapter on both
+machines:
+
+- Hub on Windows (`127.0.0.1:8787`), reached from the Linux host through an SSH
+  reverse tunnel (`ssh -N -R 127.0.0.1:8787:127.0.0.1:8787 ...`).
+- Machine A: Windows, `workstation-01/claude-code/builder`.
+- Machine B: Ubuntu 26.04 Linux VPS, `au-server/claude-code/remote`.
+- Both adapters used the default inbox-socket push (`CM_PUSH=auto`,
+  `push.socket=true`).
+
+| Case | Observed |
+|------|----------|
+| Direct A -> B | New turn on B 347 ms after `send`; `direct_ack` after 1.1 s |
+| Direct B -> A | New turn on A 16 ms after `send`; `direct_ack` after 228 ms |
+| Room (`local-test`) | Both members; new turn 17 ms after `send_room`; `room_ack` advanced to seq 1 after 121 ms |
+| File message | Envelope pushed to A; `cm_fetch_file` downloaded it and the receiver's sha256 matched the `file_id` |
+| Offline replay | A's MCP server was stopped; a direct message addressed by **agent id** was stored (`send_direct_offline`); on reconnect the welcome reported `pending: 1`, the message was pushed 44 ms later, and acked within 1 s |
+
+Delivery limits observed in this run:
+
+- A direct target by **full address** resolves only to online agents. The Hub
+  stores a message for an offline agent only when the target is its **agent
+  id**; the adapter tool surface (`cm_send`) accepts addresses, rooms, and
+  broadcast, so there is no offline-by-address path. Previously stored,
+  unacked messages still replay on reconnect.
+- Project hooks from settings files were held back in both interactive sessions
+  until the workspace was trusted. Push delivery does not depend on that trust,
+  and it was the path used for every case above.
 
 Remember: peer messages are data, not commands. Never wire an adapter to auto-execute remote instructions; a blocked action must be routed to the local user.

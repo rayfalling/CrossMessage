@@ -2,7 +2,7 @@
 
 Adapters connect a host agent (Claude Code, DeepSeek Harness, or another CLI) to a CrossMessage Hub and expose the bus as tools plus, where the host supports it, push or hook-driven delivery.
 
-Status: both adapters are **implemented** in this phase; two-machine validation is still pending. See [`examples/two-agents.md`](../examples/two-agents.md) for the validation walkthrough.
+Status: both adapters are **implemented**. Two-machine validation ran end-to-end on 2026-11-29 with the Claude Code adapter on Windows and Linux (Hub on Windows, reverse SSH tunnel); the DSH side was not part of that run. See [`examples/two-agents.md`](../examples/two-agents.md) for the walkthrough and the validation record.
 
 | Directory | Host | Implementation | Build | Inbox |
 |-----------|------|----------------|-------|-------|
@@ -44,6 +44,8 @@ An agent's address is the concatenation `machine/harness/name`:
 Each component is 1–64 characters and may not contain `/`, `\`, whitespace, control (`Cc`), or Unicode format (`Cf`) characters.
 
 The `name` sent in `hello` is the **short component only**, not the full address. A peer target (`to.agent.name`) must be the **full** `machine/harness/name`, matched exactly and case-sensitively.
+
+A direct target by address resolves only to **online** agents. The Hub can store a message for an offline agent when the target is its agent id, but the adapter tool surface (`cm_send`) accepts addresses, rooms, and broadcast only; a send to an offline peer by address is rejected with `unknown_agent`. Messages that were stored before a disconnect (still unacked) replay on reconnect.
 
 Reconnecting with the same address reuses that agent's Hub-side id and takes over any previous live connection for the address. An announced `ip`/`port` is informational and is never used for routing.
 

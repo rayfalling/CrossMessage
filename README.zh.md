@@ -140,7 +140,7 @@ npm run build
 
 ### 端到端演练
 
-[`examples/two-agents.md`](examples/two-agents.md) 给出 Windows <-> macOS/Linux 的完整流程：Hub、两台机器各一个 adapter、双向点对点消息、房间，以及带哈希校验的文件传输。Claude Code 一侧的消息通过 inbox socket 主动推送抵达，直发消息无需 prompt 即可开始一轮对话；`cm_inbox` 仍可用于窥视，以及 hook 回退模式下的会话。
+[`examples/two-agents.md`](examples/two-agents.md) 给出 Windows <-> macOS/Linux 的完整流程：Hub、两台机器各一个 adapter、双向点对点消息、房间，以及带哈希校验的文件传输。Claude Code 一侧的消息通过 inbox socket 主动推送抵达，直发消息无需 prompt 即可开始一轮对话；`cm_inbox` 仍可用于窥视，以及 hook 回退模式下的会话。该流程已于 2026-11-29 用 Windows ↔ Linux 的 Claude Code 端到端跑通，详见该文件中的验证记录。
 
 ## 协议摘要
 
@@ -164,7 +164,8 @@ npm run build
 - [x] Claude Code adapter（Python MCP server + `UserPromptSubmit`/`Stop` hooks）—— 已实现
 - [x] Claude Code 主动推送（session inbox socket，`CM_PUSH`）—— 已实现
 - [x] DeepSeek Harness adapter（TypeScript Cordis plugin）—— 已实现
-- [ ] 双机验证（Windows <-> macOS/Linux）—— 待完成
+- [x] 双机验证（Windows <-> Linux，两端均为 Claude Code，SSH 反向隧道）—— 2026-11-29 完成
+- [ ] DSH 侧双机验证 —— 待完成（2026-11-29 的这一轮只覆盖 Claude Code）
 
 ## 安全
 
