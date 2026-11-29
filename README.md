@@ -2,7 +2,7 @@
 
 CrossMessage is a cross-machine messaging bus for AI coding agents. It lets a Claude Code session on a Windows desktop talk to a DeepSeek Harness process on a Linux box — or any other CLI agent that speaks the protocol — without a shared filesystem, a chat app, or a bespoke script for every pair. A small Rust Hub is the central registration and routing node: agents connect to it outbound, report their machine and agent metadata plus an announced IP — surfaced as `ip`/`port` in presence and the agent list (`/api/agents`) for troubleshooting and future direct connections, informational only and not used for routing — and then exchange direct messages, join rooms, or transfer files. You own the network underneath (LAN, VPN, or tunnel). CrossMessage routes messages; it does not build the VPN.
 
-Status: **protocol v1 is stable — frozen for this phase**. The **Hub and both adapters are implemented**; only **two-machine validation** remains pending. See [`Hub/`](Hub/), [`protocol/v1.md`](protocol/v1.md), and [`Agent/`](Agent/).
+Status: **protocol v1 is stable — frozen for this phase**. The **Hub and both adapters are implemented**, and two-machine validation is complete. **Protocol v2 is implemented on the `v2` branch** (credentials, rename/lookup, positive acks, MessagePack, `cm-host`); end-to-end two-machine validation is pending. See [`Hub/`](Hub/), [`protocol/v1.md`](protocol/v1.md), [`protocol/v2.md`](protocol/v2.md), and [`Agent/`](Agent/).
 
 ## Architecture
 
@@ -38,11 +38,12 @@ Agents always dial out to the Hub, so nodes behind NAT do not need inbound holes
 ```
 CrossMessage/
 ├── Hub/              Rust hub (Tokio + axum)
-├── protocol/         Protocol specification (protocol/v1.md)
+├── protocol/         Protocol specification (protocol/v1.md, v2.md)
 ├── Agent/            Adapters
 │   ├── README.md     Shared adapter contract
 │   ├── claude/       Claude Code adapter — Python MCP server + hooks
-│   └── dsh/          DeepSeek Harness adapter — TypeScript Cordis plugin
+│   ├── dsh/          DeepSeek Harness adapter — TypeScript Cordis plugin
+│   └── host/         Remote-host daemon — cm-host (headless launches)
 ├── docs/             Architecture and security notes
 ├── examples/         Walkthroughs
 ├── README.md
@@ -80,7 +81,10 @@ Environment (both adapters):
 | Variable | Meaning |
 |----------|---------|
 | `CM_HUB` | Hub URL: `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`. `/ws` and the HTTP base are derived automatically; do not append `/ws` in the config |
-| `CM_TOKEN` | Shared Hub token |
+| `CM_TOKEN` | Shared Hub token (v1); use either this or `CM_CREDENTIAL` |
+| `CM_CREDENTIAL` | v2 per-agent credential (`cm2_...`); selects protocol 2, MessagePack, positive `send_result`, rename/lookup |
+| `CM_CODEC` | Optional `json` or `msgpack`; with a credential both are offered (msgpack first) |
+| `CM_ROOMS` | Comma-separated rooms to join at registration (v2) |
 | `CM_MACHINE` | Machine component of the address |
 | `CM_AGENT` | Name component of the address. Set it explicitly for both adapters: Claude otherwise derives `claude-<sha256(cwd)[:8]>`; DSH otherwise uses `dsh-<session prefix>` |
 | `CM_HARNESS` | Harness component; defaults to `claude-code` for Claude, `dsh` for DSH |
@@ -177,14 +181,14 @@ Details — message shapes, framing, `expires_at` (i64 ms), and the `codecs` fie
 - [x] Two-machine validation (Windows <-> Linux, Claude Code on both ends, reverse SSH tunnel) — completed 2026-11-29
 - [x] DSH-side validation (DSH desktop on Windows <-> Claude Code on Linux, including active push) — completed 2026-11-29
 
-### v2 — planned
+### v2 — implemented (validation pending)
 
-- [ ] MessagePack negotiation in both adapters (`@msgpack/msgpack` for DSH)
-- [ ] Positive send confirmation (synchronous ack) — persisted 10-minute dedupe
-- [ ] Per-address / per-agent credentials — HMAC-SHA-256 with a server pepper; static config plus opt-in online enrollment
-- [ ] Agent rename and lookup by name — runtime rename with a stable agent id (native in Claude Code, a DSH skill for DSH); look up a short name to its uuid and machine (offline included, newest three by default or a time window), then send to it or wake it through a remote host
-- [ ] Remote-host agent on controlled machines (Rust) — starts supported agents in headless mode by default; registers itself with the Hub and accepts commands to launch agents, which auto-join a specified room
-- [ ] v1 compatibility window — `dual` mode for 30 days, then `per-agent` only
+- [x] MessagePack negotiation in both adapters (`@msgpack/msgpack` for DSH) — implemented
+- [x] Positive send confirmation (synchronous ack) — persisted 10-minute dedupe, implemented
+- [x] Per-address / per-agent credentials — HMAC-SHA-256 with a server pepper; static config plus opt-in online enrollment, implemented
+- [x] Agent rename and lookup by name — runtime rename with a stable agent id (native in Claude Code, a DSH skill for DSH); look up a short name to its uuid and machine (offline included, newest three by default or a time window), then send to it or wake it through a remote host — implemented
+- [x] Remote-host agent on controlled machines (Rust) — `Agent/host` registers templates, accepts launch/stop/wake commands, starts headless agents by default, which auto-join a specified room — implemented (real-agent launch validation pending)
+- [ ] v1 compatibility window — policy decided (`dual` for 30 days); `compat.dual_until` deadline enforcement pending
 
 ### Lowest priority
 

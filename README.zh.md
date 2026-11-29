@@ -2,7 +2,7 @@
 
 CrossMessage 是一条面向 AI 编码代理的跨机器消息总线。它让 Windows 桌面上运行的 Claude Code 会话能够与 Linux 机器上的 DeepSeek Harness 进程通信——也支持任何实现了该协议的其他 CLI 代理——无需共享文件系统、聊天软件，也不必为每一对组合单独写脚本。一个轻量的 Rust Hub 充当中心化的注册与路由节点：各代理主动向外连接 Hub，上报所在机器、代理元数据以及通告 IP（announced IP）——该地址以 `ip`/`port` 形式在 presence 与 agent 列表（`/api/agents`）中展示，仅用于排查与后续直连，不参与路由——随后即可收发点对点消息、加入房间（room）或互传文件。底层网络（LAN、VPN 或 tunnel）由你负责；CrossMessage 只负责路由消息，不负责搭建 VPN。
 
-状态：**protocol v1 已稳定——本阶段冻结**。**Hub 与两个 adapter 均已实现**；仅剩**双机实机验证**待完成。参见 [`Hub/`](Hub/)、[`protocol/v1.md`](protocol/v1.md) 与 [`Agent/`](Agent/)。
+状态：**protocol v1 已稳定——本阶段冻结**。**Hub 与两个 adapter 均已实现**，双机验证已完成。**protocol v2 已在 `v2` 分支实现**（凭证、rename/lookup、正向 ack、MessagePack、`cm-host`），待双机实机验证。参见 [`Hub/`](Hub/)、[`protocol/v1.md`](protocol/v1.md)、[`protocol/v2.md`](protocol/v2.md) 与 [`Agent/`](Agent/)。
 
 ## 架构
 
@@ -38,11 +38,12 @@ CrossMessage 是一条面向 AI 编码代理的跨机器消息总线。它让 Wi
 ```
 CrossMessage/
 ├── Hub/              Rust Hub（Tokio + axum）
-├── protocol/         协议规范（protocol/v1.md）
+├── protocol/         协议规范（protocol/v1.md、v2.md）
 ├── Agent/            Adapter
 │   ├── README.md     各 adapter 共享的契约
 │   ├── claude/       Claude Code adapter —— Python MCP server + hooks
-│   └── dsh/          DeepSeek Harness adapter —— TypeScript Cordis plugin
+│   ├── dsh/          DeepSeek Harness adapter —— TypeScript Cordis plugin
+│   └── host/         被控机 Rust 代理 —— cm-host（headless 启动）
 ├── docs/             架构与安全说明
 ├── examples/         示例演练
 ├── README.md
@@ -80,7 +81,10 @@ curl http://<hub-host>:<port>/health
 | 变量 | 含义 |
 |------|------|
 | `CM_HUB` | Hub URL：`ws://`、`wss://`、`http://`、`https://` 或裸 `host:port`；`/ws` 与 HTTP base 自动推导，配置中不要附加 `/ws` 后缀 |
-| `CM_TOKEN` | 共享 Hub token |
+| `CM_TOKEN` | 共享 Hub token（v1）；与 `CM_CREDENTIAL` 二选一 |
+| `CM_CREDENTIAL` | v2 每 agent 凭证（`cm2_...`）；设置后使用 protocol 2、MessagePack、正向 `send_result`、rename/lookup |
+| `CM_CODEC` | 可选：`json` 或 `msgpack`；有凭证时默认同时提供（msgpack 优先） |
+| `CM_ROOMS` | 逗号分隔的 Room，注册时自动加入（v2） |
 | `CM_MACHINE` | 地址中的 machine 段 |
 | `CM_AGENT` | 地址中的 name 段。两个 adapter 都建议显式设置：Claude 未设置时按 `claude-<sha256(cwd)[:8]>` 派生；DSH 未设置时使用 `dsh-<session prefix>` |
 | `CM_HARNESS` | 地址中的 harness 段；Claude 默认 `claude-code`，DSH 默认 `dsh` |
@@ -177,14 +181,14 @@ npm run build
 - [x] 双机验证（Windows <-> Linux，两端均为 Claude Code，SSH 反向隧道）—— 2026-11-29 完成
 - [x] DSH 侧验证（Windows DSH Desktop <-> Linux Claude Code，含主动推送）—— 2026-11-29 完成
 
-### v2 —— 规划中
+### v2 —— 已实现（待实机验证）
 
-- [ ] 两个适配器协商 MessagePack（DSH 引入 `@msgpack/msgpack`）
-- [ ] 发送正向确认（同步 ack）—— 持久化去重 10 分钟
-- [ ] 每地址 / 每 agent 凭证 —— HMAC-SHA-256 + 服务端 pepper；静态配置与按需开启的在线 enrollment 混合
-- [ ] Agent 重命名与按名查询 —— 支持运行时 rename 且 agent id 保持不变（Claude Code 原生支持，DSH 提供 Skill）；可按短名查询 uuid 与所在机器（离线也显示，默认最新 3 个或指定时间窗口），并发送消息或通过远程代理唤醒
-- [ ] 被控机 Rust 代理 —— 按远程命令启动受支持的 Agent（默认 headless 模式）；代理向 Hub 注册自身并提供远程启动命令，启动的 Agent 自动加入指定 Room
-- [ ] v1 兼容期 —— `dual` 模式固定 30 天，之后仅 `per-agent`
+- [x] 两个适配器协商 MessagePack（DSH 引入 `@msgpack/msgpack`）—— 已实现
+- [x] 发送正向确认（同步 ack）—— 持久化去重 10 分钟，已实现
+- [x] 每地址 / 每 agent 凭证 —— HMAC-SHA-256 + 服务端 pepper；静态配置与按需开启的在线 enrollment 混合，已实现
+- [x] Agent 重命名与按名查询 —— 运行时 rename 且 agent id 保持不变（Claude Code 原生支持，DSH 提供 Skill）；按短名查询 uuid 与所在机器（离线也显示，默认最新 3 个或指定时间窗口），并发送消息或通过远程代理唤醒，已实现
+- [x] 被控机 Rust 代理 —— `Agent/host` 的 `cm-host`：注册模板、接收启动/停止/唤醒命令、默认 headless、启动的 Agent 自动加入指定 Room，已实现（真实 Agent 启动验证待做）
+- [ ] v1 兼容期 —— 策略已定（`dual` 固定 30 天），`compat.dual_until` 截止日强制待实现
 
 ### 最低优先级
 

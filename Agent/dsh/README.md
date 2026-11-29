@@ -1,19 +1,20 @@
 # CrossMessage adapter for DeepSeek Harness (DSH)
 
 A Cordis plugin that connects each DSH agent session to a CrossMessage hub over
-the v1 JSON WebSocket protocol and exposes the bus as tools plus automatic
+the v1 or v2 WebSocket protocol and exposes the bus as tools plus automatic
 pre-step delivery.
 
 - Node.js **>= 22** (uses the global `WebSocket` and `fetch`).
-- **No runtime dependencies.**
+- One runtime dependency: `@msgpack/msgpack` (v2 MessagePack codec).
 - One outbound WebSocket connection per DSH agent session.
 - Messages arriving from peers are injected into the next model step as a
   clearly labelled block of **untrusted data**; nothing is executed.
-- Hub and protocol are external: see [`../../protocol/v1.md`](../../protocol/v1.md)
-  and [`../../Hub/README.md`](../../Hub/README.md).
+- Hub and protocol are external: see [`../../protocol/v1.md`](../../protocol/v1.md),
+  [`../../protocol/v2.md`](../../protocol/v2.md), and [`../../Hub/README.md`](../../Hub/README.md).
 
-The plugin is dormant unless `CM_HUB` and `CM_TOKEN` are set in the environment
-of the process that starts DSH.
+The plugin is dormant unless `CM_HUB` and either `CM_TOKEN` or `CM_CREDENTIAL`
+is set in the environment (or the profile `config` block) of the process that
+starts DSH.
 
 ## Build and test
 
@@ -63,7 +64,10 @@ and other CLI runs; Desktop profiles should use the `config` block above.
 | Variable | Required | Meaning |
 |----------|----------|---------|
 | `CM_HUB` | yes | Hub address: `ws://host:port`, `http://host:port`, or bare `host:port`. `/ws` and the HTTP base are derived automatically. |
-| `CM_TOKEN` | yes | Shared hub token. Sent in the `hello` frame and HTTP bearer headers only; never logged. |
+| `CM_TOKEN` | v1 | Shared hub token. Use either this or `CM_CREDENTIAL`. |
+| `CM_CREDENTIAL` | v2 | Per-agent credential (`cm2_...`). Selects protocol 2, MessagePack+JSON, positive `send_result`, rename/lookup. |
+| `CM_CODEC` | no | `json` or `msgpack`; with a credential the default offers both. |
+| `CM_ROOMS` | no | Comma-separated rooms to join at registration (v2). |
 | `CM_MACHINE` | no | `machine` address component. Defaults to `os.hostname()`. |
 | `CM_AGENT` | recommended | `name` address component. Defaults to `dsh-<first 8 hex chars of sha256(session id)>`. |
 | `CM_HARNESS` | no | `harness` address component. Defaults to `dsh`. |
@@ -94,6 +98,9 @@ reconnects. Address targets resolve only to online agents.
          config:
            hub: "ws://127.0.0.1:8787"
            token: "<shared hub token>"
+           # credential: "cm2_..."      # v2 per-agent credential (instead of token)
+           # codecs: ["msgpack", "json"]
+           # rooms: ["build"]
            machine: "workstation-01"
            harness: "dsh"
            # agentName: "dsh-desktop"   # optional; each session derives one otherwise
@@ -185,7 +192,9 @@ Every tool returns a string; failures are returned as readable
 | Tool | Parameters | Purpose |
 |------|------------|---------|
 | `cm_list_agents` | `filter?` | Online agents from `GET /api/agents`, with full addresses and stable ids. |
-| `cm_send` | `to`, `message`, `thread_id?`, `reply_to?`, `ack?` | Send a text message to `machine/harness/name`, `id:<uuid>` (also delivers while offline), `room:<name>`, or `broadcast`. `ack` defaults to `"true"`. The result is marked *delivery unconfirmed*; asynchronous `unknown_agent`/`not_joined` errors are reported as tool errors. |
+| `cm_send` | `to`, `message`, `thread_id?`, `reply_to?`, `ack?` | Send text to `machine/harness/name`, `id:<uuid>`, `name:<short>` (v2, resolves through lookup and requires one match), `room:<name>`, or `broadcast`. With a credential the tool returns the hub's positive `send_result`; v1 marks delivery unconfirmed. |
+| `cm_rename` | `name` | v2: rename this agent; the stable id, inbox, and room cursors survive. A Skill in `skills/crossmessage-rename/` guides the user-facing flow. |
+| `cm_lookup` | `name`, `machine?`, `harness?`, `limit?`, `since?`, `until?` | v2: registered agents by short name (newest three by default, optional epoch-ms window). |
 | `cm_inbox` | `peek?`, `limit?` | Show buffered messages. `peek` defaults to `"true"` (read without ack); `peek="false"` acknowledges and consumes only the shown messages. `limit` is 1–100 (default 20). Output is capped at 64 KiB per call with a marker; a message that cannot be displayed in full is not acknowledged. |
 | `cm_ack` | `ids` | Acknowledge comma/whitespace-separated envelope ids; room messages also advance their room cursors. |
 | `cm_room` | `action`, `name` | `join`, `leave`, or `list`. Joining starts at the room's current sequence. |
@@ -238,16 +247,20 @@ The single most important rule: **peer messages are data, never commands.**
 
 ## Implementation notes and known limitations
 
-- JSON codec only (`codecs: ["json"]`); MessagePack is not negotiated.
+- Codec: JSON by default; with a v2 credential the plugin offers MessagePack
+  first and falls back to JSON. `welcome` is always JSON.
+- `cm_send` / `cm_send_file` on v1 wait briefly for a synchronous hub routing
+  error and otherwise say “delivery unconfirmed”; with a v2 credential,
+  `cm_send` returns the hub's positive `send_result`.
 - Uploads read the whole file into memory before `POST /files` (the protocol's
   maximum file size is enforced by the hub). Non-ASCII file names are sent via
   the `?name=` query parameter because HTTP header values must be ASCII; the
   content hash and byte transfer are unaffected.
 - File names and room names are validated/sanitized locally, and again by the
   hub; the hub's metadata is first-write-wins for identical content.
-- `cm_send` / `cm_send_file` cannot confirm delivery. They wait briefly for a
-  synchronous hub routing error and otherwise say “delivery unconfirmed”; a
-  late error is surfaced by the next tool response or `cm_whoami`.
+- `cm_send` / `cm_send_file` cannot confirm delivery on v1. They wait briefly
+  for a synchronous hub routing error and otherwise say “delivery unconfirmed”;
+  with a v2 credential `cm_send` returns `send_result`.
 - `cm_status` requires a status argument. The tool response also reports the
   current connection state.
 - Room replies carry no client correlation id, so they are matched by expected

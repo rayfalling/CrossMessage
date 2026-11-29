@@ -51,7 +51,10 @@ token is never written to logs or printed.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CM_HUB` | `ws://127.0.0.1:8787` | Hub address. `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`; HTTP and WebSocket use the same port. |
-| `CM_TOKEN` | *(required)* | Shared hub token. Required for the WebSocket hello and every file HTTP request. |
+| `CM_TOKEN` | *(required for v1)* | Shared hub token. Use either this or `CM_CREDENTIAL`. |
+| `CM_CREDENTIAL` | — | v2 per-agent credential (`cm2_...`). Selects protocol 2, MessagePack+JSON, positive `send_result`, rename/lookup. |
+| `CM_CODEC` | auto | `json` or `msgpack`. With a credential the default offers both (msgpack first). |
+| `CM_ROOMS` | — | Comma-separated rooms to join at registration (v2). |
 | `CM_MACHINE` | `socket.gethostname()` | Address component. |
 | `CM_HARNESS` | `claude-code` | Address component. |
 | `CM_AGENT` | `claude-<sha256(cwd)[:8]>` | Address component. **Set this explicitly.** |
@@ -161,7 +164,9 @@ interface, so the adapter treats a push as best effort.
 | Tool | Purpose |
 | --- | --- |
 | `cm_list_agents(filter="")` | JSON list from the presence cache. Filter is a case-insensitive substring over address/machine/harness/name. |
-| `cm_send(to, message, thread_id="", reply_to="", ack="true")` | Send text to a full `machine/harness/name`, `id:<uuid>` (stable agent id; also delivers while the peer is offline), `room:<name>`, or `broadcast`. Returns `sent` after the confirmation window; target errors are returned as errors. |
+| `cm_send(to, message, thread_id="", reply_to="", ack="true")` | Send text to a full `machine/harness/name`, `id:<uuid>`, `name:<short>` (v2, resolves through lookup and requires one match), `room:<name>`, or `broadcast`. With a credential it returns the hub's positive `send_result`; v1 returns `sent` after the confirmation window. |
+| `cm_rename(name)` | v2: rename this agent; the stable id, inbox, and room cursors survive. Native `/rename` is mirrored automatically. |
+| `cm_lookup(name, machine="", harness="", limit="3", since="", until="")` | v2: registered agents by short name; newest three by default, optional epoch-ms window. |
 | `cm_inbox(peek="true", limit="20")` | Read spooled messages as JSON. The default is read-only; pass `peek="false"` explicitly to mark them consumed (acked by the poller). |
 | `cm_ack(ids)` | Mark comma/whitespace-separated message ids consumed. |
 | `cm_room(action, name)` | `join`, `leave`, or `list`; returns online members. |

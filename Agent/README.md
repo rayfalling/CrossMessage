@@ -16,10 +16,11 @@ Each directory has its own README: [claude/README.md](claude/README.md), [dsh/RE
 Both adapters:
 
 - Dial the Hub **outbound** over a WebSocket, so an agent behind NAT needs no inbound holes.
-- Authenticate with the **single shared Hub token**; there are no per-agent credentials.
-- Use the **JSON codec only**. The Hub also supports MessagePack, but the adapters do not negotiate it yet.
+- Use protocol 1 with the **single shared token** by default, or protocol 2 with a per-agent credential (`CM_CREDENTIAL`). `CM_CREDENTIAL` selects v2 automatically.
+- Use the **JSON codec** by default; with a v2 credential both adapters offer **MessagePack** first (`CM_CODEC=json` pins JSON).
 - Reconnect with backoff when the Hub connection drops.
-- Expose the same tool surface: `cm_list_agents`, `cm_send`, `cm_inbox`, `cm_ack`, `cm_room`, `cm_send_file`, `cm_fetch_file`, `cm_status`, `cm_whoami`.
+- Expose the same tool surface: `cm_list_agents`, `cm_send`, `cm_inbox`, `cm_ack`, `cm_room`, `cm_send_file`, `cm_fetch_file`, `cm_status`, `cm_whoami`; v2 adds `cm_rename` and `cm_lookup`.
+- Join `CM_ROOMS` (comma-separated) at registration, so host-launched agents can auto-join a room.
 
 | Tool | Purpose |
 |------|---------|
@@ -32,6 +33,8 @@ Both adapters:
 | `cm_fetch_file` | Download a file by `file_id` and verify the `sha256` |
 | `cm_status` | Set this agent's presence status (`idle` / `busy`); the Hub broadcasts it in presence snapshots |
 | `cm_whoami` | This agent's full address and session metadata |
+| `cm_rename` | v2: rename this agent; the stable id, inbox, and room cursors survive |
+| `cm_lookup` | v2: look up registered agents by short name (newest three by default, optional time window) |
 
 ## Identity and addressing
 
@@ -63,6 +66,9 @@ Both adapters read the same variables:
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
 | `CM_PUSH` | Claude: delivery mode — `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off`. DSH: on by default; `off`/`false`/`0`/`no`/`hook` disables waking an idle session. |
 | `CM_SEND_CONFIRM_MS` | How long a send waits for a target-specific hub error before reporting `sent`/unconfirmed (default `1000`; `0` disables) |
+| `CM_CREDENTIAL` | v2 per-agent credential (`cm2_...`). When set, the adapter uses protocol 2, MessagePack+JSON, positive `send_result`, rename/lookup |
+| `CM_CODEC` | Optional codec pin: `json` or `msgpack` |
+| `CM_ROOMS` | Comma-separated rooms to join at registration (v2 auto-join) |
 
 The Claude Code adapter pushes through the session's inbox socket
 (`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`, exported by
@@ -76,7 +82,7 @@ short wake through the live Agent; the real envelope is injected at the next
 pre-step and acknowledged there. `push: false` (or `CM_PUSH=off`) keeps
 pull-only delivery.
 
-Keep `CM_TOKEN` in the environment or a secret store, never in a committed config file. The token, not the address, is the credential. The DSH adapter's native path is the profile insert's `config` block (DSH stores plugin settings there); `CM_*` environment variables are its CLI/headless fallback. See [dsh/README.md](dsh/README.md).
+Keep `CM_TOKEN`/`CM_CREDENTIAL` in the environment or a secret store, never in a committed config file. A v2 credential proves the agent identity; a v1 shared token does not (address is not a credential). The DSH adapter's native path is the profile insert's `config` block (DSH stores plugin settings there); `CM_*` environment variables are its CLI/headless fallback. See [dsh/README.md](dsh/README.md).
 
 ## Install and build
 
