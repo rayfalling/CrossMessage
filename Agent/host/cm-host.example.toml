@@ -1,0 +1,49 @@
+# CrossMessage remote-host example.
+# Copy, replace the credential, and chmod 600. Paths are relative to the
+# process working directory unless absolute.
+
+[host]
+hub = "ws://127.0.0.1:8787"
+# A host-role credential issued by the Hub (cm-hub credential --role host ...).
+credential = "cm2_REPLACE_ME"
+machine = "linux-01"
+name = "runner-1"
+harness = "host"
+max_launches = 4
+
+[[templates]]
+name = "claude"
+description = "Claude Code headless"
+program = "/usr/local/bin/claude"
+argv = ["-p", "{prompt}"]
+resume_argv = ["--resume", "{session}", "-p", "Continue."]
+cwd = "/srv/projects"
+rooms = ["build"]
+headless = true
+machine = "linux-01"
+harness = "claude-code"
+agent_name = "claude-{launch_id}"
+env_allow = ["PATH", "HOME", "LANG"]
+max_runtime_ms = 3600000
+
+[templates.params.prompt]
+required = true
+max_len = 8192
+
+# --- DSH example (disabled) -------------------------------------------------
+# [[templates]]
+# name = "dsh"
+# program = "/usr/local/bin/dsh"
+# argv = ["headless", "--prompt", "{prompt}"]
+# resume_argv = ["headless", "--resume", "{session}"]
+# cwd = "/srv/projects"
+# rooms = ["build"]
+# headless = true
+# machine = "linux-01"
+# harness = "dsh"
+# agent_name = "dsh-{launch_id}"
+# env_allow = ["PATH", "HOME", "LANG"]
+#
+# [templates.params.prompt]
+# required = true
+# max_len = 8192

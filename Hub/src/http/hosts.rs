@@ -338,6 +338,43 @@ pub async fn wake(
     let Some(_host) = state.hosts.get(&record.host_id).map(|host| host.clone()) else {
         return error_response(&HubError::HostOffline);
     };
+    let agent_record = match state.store.get_agent(agent_id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return error_response(&HubError::NotAuthorized),
+        Err(err) => {
+            tracing::error!(%err, "failed to load wake agent");
+            return error_response(&HubError::Internal("wake failed".to_string()));
+        }
+    };
+    let credential = new_credential();
+    let new_record = CredentialRecord {
+        hash: credential_hash(&state.cfg.pepper, &credential),
+        agent_id: Some(agent_id),
+        address: Some(agent_record.address.clone()),
+        role: Role::Agent,
+        created_at: now_ms(),
+        expires_at: None,
+        revoked: false,
+    };
+    match state.store.credential_for_agent(agent_id).await {
+        Ok(Some(_)) => {
+            if let Err(err) = state.store.replace_credential(agent_id, new_record).await {
+                tracing::error!(%err, "failed to rotate credential for wake");
+                return error_response(&HubError::Internal("wake failed".to_string()));
+            }
+        }
+        Ok(None) => {
+            if let Err(err) = state.store.upsert_credential(new_record).await {
+                tracing::error!(%err, "failed to issue credential for wake");
+                return error_response(&HubError::Internal("wake failed".to_string()));
+            }
+        }
+        Err(err) => {
+            tracing::error!(%err, "failed to load credential for wake");
+            return error_response(&HubError::Internal("wake failed".to_string()));
+        }
+    }
+
     let frame = ServerFrame::HostCmd {
         request_id: Uuid::now_v7(),
         command: HostCommand::Wake,
@@ -345,9 +382,20 @@ pub async fn wake(
         template: Some(record.template.clone()),
         room: record.room.clone(),
         params: HashMap::new(),
-        agent: None,
-        credential: None,
-        session: None,
+        agent: Some(AgentInfo {
+            machine: agent_record.machine,
+            harness: agent_record.harness,
+            name: agent_record.name,
+            id: Some(agent_id),
+            rooms: record.room.iter().cloned().collect(),
+            session: agent_record.session.clone(),
+            cwd: None,
+            ip: None,
+            port: None,
+            caps: vec!["file".to_string()],
+        }),
+        credential: Some(credential),
+        session: agent_record.session,
     };
     if !state.registry.push(record.host_id, &frame) {
         return error_response(&HubError::HostOffline);
