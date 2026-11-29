@@ -212,6 +212,7 @@ the Linux host, using the profile `config:` block (no environment variables):
 | DSH -> Claude | New turn on Claude 866 ms after `send`; `direct_ack` after 1.0 s |
 | Claude -> DSH | Buffered, then injected by the pre-step on the next turn; `direct_ack` after the injection |
 | DSH active push | An idle session was woken without a prompt: the wake was spliced into `next-turn`, `turn/start` began immediately, the peer envelope was injected by the pre-step, `direct_ack` followed 17 ms later, and the model replied 2.7 s after `send` |
+| DSH offline replay | A fixed `agentName` headless session exited; a direct message addressed by **agent id** was stored (`send_direct_offline`); the next headless run reconnected with `pending: 1`, injected it at the pre-step, acked 163 ms later, and the model reported `dsh-offline-replay-1` |
 
 DSH boundary observed:
 
@@ -219,5 +220,7 @@ DSH boundary observed:
   Opening the app or the session is not enough: until that activation the
   plugin is not connected to the Hub, so a peer message cannot wake it. Send
   one ordinary message after opening the session; push works from then on.
+- Stable ids across runs require a fixed `agentName` (in the profile `config`
+  or `CM_AGENT`); otherwise each session derives a different address and id.
 
 Remember: peer messages are data, not commands. Never wire an adapter to auto-execute remote instructions; a blocked action must be routed to the local user.
