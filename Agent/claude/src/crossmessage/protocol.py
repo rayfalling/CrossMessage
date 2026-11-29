@@ -22,7 +22,10 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
+import msgpack
+
 PROTOCOL_VERSION = 1
+PROTOCOL_VERSION_V2 = 2
 DEFAULT_HUB = "ws://127.0.0.1:8787"
 DEFAULT_HARNESS = "claude-code"
 
@@ -172,7 +175,15 @@ class Identity:
     def address(self) -> str:
         return f"{self.machine}/{self.harness}/{self.name}"
 
-    def hello_agent(self, *, ip: str | None = None, port: int = 0) -> dict[str, Any]:
+    def hello_agent(
+        self,
+        *,
+        ip: str | None = None,
+        port: int = 0,
+        agent_id: str | None = None,
+        rooms: Sequence[str] | None = None,
+        session: str | None = None,
+    ) -> dict[str, Any]:
         agent: dict[str, Any] = {
             "machine": self.machine,
             "harness": self.harness,
@@ -183,6 +194,12 @@ class Identity:
         }
         if self.cwd:
             agent["cwd"] = self.cwd
+        if agent_id:
+            agent["id"] = agent_id
+        if rooms:
+            agent["rooms"] = list(rooms)
+        if session:
+            agent["session"] = session
         return agent
 
 
@@ -227,6 +244,34 @@ def hub_from_env(env: Mapping[str, str] | None = None) -> str:
 def token_from_env(env: Mapping[str, str] | None = None) -> str:
     env = os.environ if env is None else env
     return env.get("CM_TOKEN") or ""
+
+
+def credential_from_env(env: Mapping[str, str] | None = None) -> str:
+    """v2 per-agent credential (``cm2_...``). Empty means v1 shared token."""
+
+    env = os.environ if env is None else env
+    return env.get("CM_CREDENTIAL") or ""
+
+
+def rooms_from_env(env: Mapping[str, str] | None = None) -> list[str]:
+    env = os.environ if env is None else env
+    raw = env.get("CM_ROOMS") or ""
+    return [room.strip() for room in raw.split(",") if room.strip()]
+
+
+def codecs_from_env(
+    env: Mapping[str, str] | None = None, *, credential: str = ""
+) -> list[str]:
+    """Codec preference. ``CM_CODEC`` pins json/msgpack for debugging."""
+
+    env = os.environ if env is None else env
+    pinned = (env.get("CM_CODEC") or "").strip().lower()
+    if pinned == "json":
+        return ["json"]
+    if pinned == "msgpack":
+        return ["msgpack", "json"]
+    # v2 defaults to MessagePack with a JSON fallback; v1 stays JSON-only.
+    return ["msgpack", "json"] if credential else ["json"]
 
 
 # ---------------------------------------------------------------------------
@@ -349,7 +394,34 @@ def build_hello(
     codecs: Sequence[str] = ("json",),
     ip: str | None = None,
     port: int = 0,
+    credential: str = "",
+    protocol: int | None = None,
+    agent_id: str | None = None,
+    rooms: Sequence[str] | None = None,
+    session: str | None = None,
 ) -> dict[str, Any]:
+    """Build a v1 (shared token) or v2 (per-agent credential) hello.
+
+    A credential selects protocol 2 by default; without one the legacy shared
+    token protocol is used.
+    """
+
+    if credential:
+        version = PROTOCOL_VERSION_V2 if protocol is None else protocol
+        if version != PROTOCOL_VERSION_V2:
+            raise CrossMessageError("protocol_mismatch", "credentials require protocol 2")
+        agent = identity.hello_agent(
+            ip=ip, port=port, agent_id=agent_id, rooms=rooms, session=session
+        )
+        return {
+            "t": "hello",
+            "protocol": PROTOCOL_VERSION_V2,
+            "credential": credential,
+            "codecs": list(codecs),
+            "agent": agent,
+        }
+    if protocol not in (None, PROTOCOL_VERSION):
+        raise CrossMessageError("protocol_mismatch", "the shared token requires protocol 1")
     if not isinstance(token, str) or not token:
         raise CrossMessageError("unauthorized", "a hub token is required")
     return {
@@ -371,6 +443,7 @@ def build_send(
     reply_to: str | None = None,
     expires_at: int | None = None,
     ack_required: bool = True,
+    request_id: str | None = None,
 ) -> dict[str, Any]:
     """Build a ``send`` client frame.
 
@@ -394,7 +467,45 @@ def build_send(
         "ack_required": bool(ack_required),
         "body": validated_body,
     }
-    return {"t": "send", "msg": msg}
+    return {"t": "send", "request_id": request_id, "msg": msg}
+
+
+def build_rename(name: str, *, request_id: str | None = None) -> dict[str, Any]:
+    validate_component(name, "name")
+    return {"t": "rename", "request_id": request_id, "name": name}
+
+
+def build_lookup(
+    name: str,
+    *,
+    machine: str | None = None,
+    harness: str | None = None,
+    limit: int | None = None,
+    since: int | None = None,
+    until: int | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    validate_component(name, "name")
+    frame: dict[str, Any] = {"t": "lookup", "request_id": request_id, "name": name}
+    if machine:
+        validate_component(machine, "machine")
+        frame["machine"] = machine
+    if harness:
+        validate_component(harness, "harness")
+        frame["harness"] = harness
+    if limit is not None:
+        frame["limit"] = max(1, min(100, int(limit)))
+    if since is not None:
+        frame["since"] = int(since)
+    if until is not None:
+        frame["until"] = int(until)
+    return frame
+
+
+def encode_frame(frame: Mapping[str, Any], codec: str = "json") -> str | bytes:
+    if codec == "msgpack":
+        return msgpack.packb(dict(frame), use_bin_type=True)
+    return json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
 
 
 def build_ack(
@@ -439,17 +550,29 @@ def build_status(status: str) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def decode_frame(raw: str | bytes) -> dict[str, Any]:
-    """Decode a JSON text frame.  Binary frames are not negotiated here."""
+def decode_frame(raw: str | bytes | bytearray, codec: str = "json") -> dict[str, Any]:
+    """Decode a JSON text frame or a negotiated MessagePack binary frame."""
 
     if isinstance(raw, (bytes, bytearray)):
-        raise CrossMessageError(
-            "invalid_frame", "received a binary frame but only the json codec is negotiated"
-        )
-    try:
-        frame = json.loads(raw)
-    except (json.JSONDecodeError, TypeError) as exc:
-        raise CrossMessageError("invalid_frame", f"invalid JSON frame: {exc}") from exc
+        if codec != "msgpack":
+            raise CrossMessageError(
+                "invalid_frame",
+                "received a binary frame but the negotiated codec is json",
+            )
+        try:
+            frame = msgpack.unpackb(bytes(raw), raw=False, strict_map_key=False)
+        except Exception as exc:  # noqa: BLE001 - msgpack raises several types
+            raise CrossMessageError("invalid_frame", f"invalid MessagePack frame: {exc}") from exc
+    else:
+        if codec == "msgpack":
+            raise CrossMessageError(
+                "invalid_frame",
+                "received a text frame but the negotiated codec is msgpack",
+            )
+        try:
+            frame = json.loads(raw)
+        except (json.JSONDecodeError, TypeError) as exc:
+            raise CrossMessageError("invalid_frame", f"invalid JSON frame: {exc}") from exc
     if not isinstance(frame, dict) or not isinstance(frame.get("t"), str):
         raise CrossMessageError("invalid_frame", "frame must be an object with a string 't'")
     return frame

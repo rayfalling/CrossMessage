@@ -7,15 +7,20 @@ import json
 import pytest
 
 from crossmessage.protocol import (
+    PROTOCOL_VERSION_V2,
     CrossMessageError,
     Identity,
     build_ack,
     build_hello,
+    build_lookup,
     build_ping,
+    build_rename,
     build_room,
     build_send,
     build_status,
+    decode_frame,
     derive_agent_name,
+    encode_frame,
     format_envelope,
     identity_from_env,
     parse_target,
@@ -177,6 +182,44 @@ class TestFrameBuilders:
     def test_hello_requires_token(self) -> None:
         with pytest.raises(CrossMessageError):
             build_hello("", Identity("m", "h", "n"))
+
+    def test_v2_hello_uses_credential_and_id_claim(self) -> None:
+        identity = Identity("m", "claude-code", "builder", cwd="/work")
+        hello = build_hello(
+            "",
+            identity,
+            credential="cm2_secret",
+            codecs=["msgpack", "json"],
+            agent_id="0192f3a4-1111-7abc-8def-0123456789ab",
+            rooms=["build"],
+            session="session-1",
+        )
+        assert hello["protocol"] == PROTOCOL_VERSION_V2
+        assert hello["credential"] == "cm2_secret"
+        assert "token" not in hello
+        assert hello["agent"]["id"] == "0192f3a4-1111-7abc-8def-0123456789ab"
+        assert hello["agent"]["rooms"] == ["build"]
+        assert hello["agent"]["session"] == "session-1"
+
+    def test_v2_frames(self) -> None:
+        rename = build_rename("builder-2", request_id="r-1")
+        assert rename == {"t": "rename", "request_id": "r-1", "name": "builder-2"}
+        lookup = build_lookup("builder", machine="m1", limit=9, since=1, until=2)
+        assert lookup["t"] == "lookup"
+        assert lookup["name"] == "builder"
+        assert lookup["machine"] == "m1"
+        assert lookup["limit"] == 9
+
+    def test_msgpack_roundtrip_matches_json(self) -> None:
+        frame = build_send(
+            target={"kind": "agent", "id": "0192f3a4-1111-7abc-8def-0123456789ab"},
+            text="hello",
+            request_id="s-1",
+        )
+        encoded = encode_frame(frame, "msgpack")
+        assert isinstance(encoded, bytes)
+        assert decode_frame(encoded, "msgpack") == frame
+        assert decode_frame(encode_frame(frame, "json"), "json") == frame
 
     def test_text_send(self) -> None:
         frame = build_send(

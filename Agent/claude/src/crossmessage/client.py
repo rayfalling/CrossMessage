@@ -32,17 +32,22 @@ from websockets.exceptions import ConnectionClosed
 
 from .protocol import (
     PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2,
     CrossMessageError,
     Identity,
     build_ack,
     build_hello,
+    build_lookup,
     build_ping,
+    build_rename,
     build_room,
     build_send,
     build_status,
     decode_frame,
+    encode_frame,
     error_from_frame,
     parse_target,
+    validate_component,
     validate_room_name,
 )
 
@@ -51,6 +56,47 @@ logger = logging.getLogger(__name__)
 MessageHandler = Callable[[Mapping[str, Any]], Any | Awaitable[Any]]
 
 DEFAULT_SEND_CONFIRM_SECONDS = 1.0
+DEFAULT_SEND_RESULT_SECONDS = 5.0
+
+
+def _session_name_from_env(env: Mapping[str, str] | None = None) -> str | None:
+    """Read a user-set Claude Code session name from ``sessions/<pid>.json``.
+
+    ``/rename`` writes ``name`` with ``nameSource: "user"``. Auto-derived or
+    collision names are ignored so they do not churn the bus identity.
+    """
+
+    env = os.environ if env is None else env
+    pid = env.get("CLAUDE_PID")
+    if not pid:
+        return None
+    path = Path.home() / ".claude" / "sessions" / f"{pid}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if data.get("nameSource") != "user":
+        return None
+    name = data.get("name")
+    if not isinstance(name, str):
+        return None
+    try:
+        return validate_component(name, "name")
+    except CrossMessageError:
+        return None
+
+
+def _state_path_for(credential: str) -> Path:
+    digest = hashlib.sha256(credential.encode("utf-8")).hexdigest()[:16]
+    return Path.home() / ".crossmessage" / "state" / f"{digest}.json"
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except (ValueError, AttributeError):
+        return False
+    return True
 
 
 def _confirm_timeout_from_env() -> float:
@@ -142,7 +188,12 @@ def _describe_exception(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {text}" if text else type(exc).__name__
 
 
-def check_welcome(welcome: Mapping[str, Any]) -> str:
+def check_welcome(
+    welcome: Mapping[str, Any],
+    *,
+    expected_protocol: int = PROTOCOL_VERSION,
+    allow_msgpack: bool = False,
+) -> str:
     """Validate the protocol/codec fields of a welcome frame.
 
     Returns the negotiated codec.  Raises ``protocol_mismatch`` for a hub that
@@ -150,13 +201,14 @@ def check_welcome(welcome: Mapping[str, Any]) -> str:
     """
 
     protocol = welcome.get("protocol")
-    if protocol != PROTOCOL_VERSION:
+    if protocol != expected_protocol:
         raise CrossMessageError(
             "protocol_mismatch",
-            f"hub welcome protocol {protocol!r} is not {PROTOCOL_VERSION}",
+            f"hub welcome protocol {protocol!r} is not {expected_protocol}",
         )
     codec = welcome.get("codec")
-    if codec not in (None, "json"):
+    allowed = (None, "json", "msgpack") if allow_msgpack else (None, "json")
+    if codec not in allowed:
         raise CrossMessageError(
             "unsupported_codec", f"hub negotiated unsupported codec {codec!r}"
         )
@@ -191,12 +243,27 @@ class HubClient:
         ip: str | None = None,
         port: int = 0,
         send_confirm_timeout: float | None = None,
+        credential: str = "",
+        codecs: list[str] | None = None,
+        rooms: list[str] | None = None,
+        state_path: Path | None = None,
     ) -> None:
         self.hub = hub
         self._token = token
+        self._credential = credential
         self.identity = identity
         self.ws_url, self.http_base = normalize_hub_url(hub)
         self._on_message = on_message
+        self._codecs = codecs or (["msgpack", "json"] if credential else ["json"])
+        self._rooms = list(rooms or [])
+        self._codec = "json"
+        self._state_path = state_path or (
+            _state_path_for(credential) if credential else None
+        )
+        self._send_results: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._rename_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._lookup_waiters: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._name_sync_task: asyncio.Task[None] | None = None
         self.ping_interval = ping_interval
         self.pong_timeout = pong_timeout
         self.connect_timeout = connect_timeout
@@ -233,6 +300,74 @@ class HubClient:
         self._send_confirm_lock = asyncio.Lock()
         self._error_seq = 0
         self._error_event = asyncio.Event()
+        if credential:
+            self._apply_persisted_identity()
+
+    # -- persisted identity / native rename -----------------------------
+
+    def _apply_persisted_identity(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            data = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        agent_id = data.get("agent_id")
+        if isinstance(agent_id, str) and _is_uuid(agent_id):
+            self._agent_id = agent_id
+        name = data.get("name")
+        if isinstance(name, str) and name:
+            try:
+                validate_component(name, "name")
+            except CrossMessageError:
+                return
+            self.identity = Identity(
+                machine=self.identity.machine,
+                harness=self.identity.harness,
+                name=name,
+                cwd=self.identity.cwd,
+            )
+
+    def _apply_native_name(self) -> None:
+        native = _session_name_from_env()
+        if not native or native == self.identity.name:
+            return
+        self.identity = Identity(
+            machine=self.identity.machine,
+            harness=self.identity.harness,
+            name=native,
+            cwd=self.identity.cwd,
+        )
+
+    def _save_state(self) -> None:
+        if self._state_path is None:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._state_path.with_name(f".{self._state_path.name}.{os.getpid()}.tmp")
+            tmp.write_text(
+                json.dumps(
+                    {"agent_id": self._agent_id, "name": self.identity.name},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(tmp, self._state_path)
+        except OSError as exc:
+            logger.warning("failed to persist crossmessage identity: %s", exc)
+
+    async def _name_sync_loop(self) -> None:
+        """Mirror a native Claude Code ``/rename`` to the hub."""
+
+        while not self._closing:
+            await asyncio.sleep(5.0)
+            native = _session_name_from_env()
+            if not native or native == self.identity.name:
+                continue
+            try:
+                await self.rename(native)
+            except Exception as exc:  # noqa: BLE001 - retry on the next tick
+                logger.debug("native rename sync failed: %s", exc)
 
     # -- lifecycle -----------------------------------------------------
 
@@ -278,6 +413,10 @@ class HubClient:
         self._supervisor_task = asyncio.create_task(
             self._supervise(), name=f"crossmessage-{self.identity.name}"
         )
+        if self._credential and self._name_sync_task is None:
+            self._name_sync_task = asyncio.create_task(
+                self._name_sync_loop(), name="crossmessage-name-sync"
+            )
 
     async def wait_connected(self, timeout: float = 10.0) -> None:
         try:
@@ -294,6 +433,10 @@ class HubClient:
         self._supervisor_task = None
         if task is not None:
             task.cancel()
+        name_task = self._name_sync_task
+        self._name_sync_task = None
+        if name_task is not None:
+            name_task.cancel()
         ws = self._ws
         if ws is not None:
             try:
@@ -305,9 +448,15 @@ class HubClient:
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+        if name_task is not None:
+            try:
+                await name_task
+            except (asyncio.CancelledError, Exception):
+                pass
         self._connected.clear()
         self._ws = None
         self._fail_room_waiters(CrossMessageError("unavailable", "client closed"))
+        self._fail_result_waiters(CrossMessageError("unavailable", "client closed"))
 
     # -- connection state machine --------------------------------------
 
@@ -340,13 +489,31 @@ class HubClient:
         )
         ping_task: asyncio.Task[None] | None = None
         try:
-            hello = build_hello(self._token, self.identity, ip=self._ip, port=self._port)
+            self._apply_native_name()
+            hello = build_hello(
+                self._token,
+                self.identity,
+                codecs=self._codecs,
+                ip=self._ip,
+                port=self._port,
+                credential=self._credential,
+                agent_id=self._agent_id,
+                rooms=self._rooms,
+                session=os.environ.get("CLAUDE_CODE_SESSION_ID"),
+            )
             await ws.send(json.dumps(hello, ensure_ascii=False, separators=(",", ":")))
             welcome = await self._await_welcome(ws)
 
-            check_welcome(welcome)
+            self._codec = check_welcome(
+                welcome,
+                expected_protocol=(
+                    PROTOCOL_VERSION_V2 if self._credential else PROTOCOL_VERSION
+                ),
+                allow_msgpack=bool(self._credential),
+            )
             agent_id = welcome["agent_id"]
             self._agent_id = agent_id
+            self._save_state()
             self._pending_count = int(welcome.get("pending") or 0)
             self._replace_presence(welcome.get("agents"))
             self._last_error = None
@@ -373,6 +540,9 @@ class HubClient:
             except Exception:
                 pass
             self._fail_room_waiters(
+                CrossMessageError("unavailable", "connection to the hub was lost")
+            )
+            self._fail_result_waiters(
                 CrossMessageError("unavailable", "connection to the hub was lost")
             )
 
@@ -408,7 +578,7 @@ class HubClient:
             except ConnectionClosed:
                 return
             try:
-                frame = decode_frame(raw)
+                frame = decode_frame(raw, self._codec)
             except CrossMessageError as exc:
                 logger.debug("ignoring undecodable hub frame: %s", exc)
                 continue
@@ -479,6 +649,27 @@ class HubClient:
         if tag == "ack":
             self._last_ack = dict(frame)
             return
+        if tag == "send_result":
+            request_id = frame.get("request_id")
+            if isinstance(request_id, str):
+                future = self._send_results.pop(request_id, None)
+                if future is not None and not future.done():
+                    future.set_result(dict(frame))
+            return
+        if tag == "rename_result":
+            request_id = frame.get("request_id")
+            if isinstance(request_id, str):
+                future = self._rename_waiters.pop(request_id, None)
+                if future is not None and not future.done():
+                    future.set_result(dict(frame))
+            return
+        if tag == "lookup_result":
+            request_id = frame.get("request_id")
+            if isinstance(request_id, str):
+                future = self._lookup_waiters.pop(request_id, None)
+                if future is not None and not future.done():
+                    future.set_result(dict(frame))
+            return
         if tag == "pong":
             ts = frame.get("ts")
             self._last_pong_ts = ts if isinstance(ts, int) else None
@@ -531,6 +722,18 @@ class HubClient:
                 if not future.done():
                     future.set_exception(error)
 
+    def _fail_result_waiters(self, error: CrossMessageError) -> None:
+        for mapping in (
+            self._send_results,
+            self._rename_waiters,
+            self._lookup_waiters,
+        ):
+            waiters = list(mapping.values())
+            mapping.clear()
+            for future in waiters:
+                if not future.done():
+                    future.set_exception(error)
+
     # -- sending -------------------------------------------------------
 
     def _require_connection(self) -> Any:
@@ -543,7 +746,7 @@ class HubClient:
 
     async def _send_frame(self, frame: Mapping[str, Any]) -> None:
         ws = self._require_connection()
-        payload = json.dumps(frame, ensure_ascii=False, separators=(",", ":"))
+        payload = encode_frame(frame, self._codec)
         async with self._send_lock:
             try:
                 await ws.send(payload)
@@ -565,16 +768,70 @@ class HubClient:
         expires_at: int | None = None,
         ack_required: bool = True,
         confirm: bool | None = None,
-    ) -> None:
-        """Send one envelope and, by default, surface a target-specific error.
+    ) -> dict[str, Any] | None:
+        """Send one envelope.
 
-        The hub has no positive acknowledgement for a send, so confirmation
-        waits up to ``send_confirm_timeout`` (``CM_SEND_CONFIRM_MS``, default
-        1 s) for an error frame naming this target.  A timeout means "no error
-        observed", not a guarantee of delivery.
+        With a v2 credential this waits for a positive ``send_result`` and
+        returns it (raising on ``rejected``).  The v1 shared-token path keeps
+        the old "wait briefly for a target-specific error" behavior and returns
+        ``None``.
         """
 
-        target = parse_target(to)
+        if self._credential and isinstance(to, str) and to.startswith("name:"):
+            matches = (await self.lookup(to[len("name:") :])).get("matches") or []
+            if not matches:
+                raise CrossMessageError(
+                    "unknown_agent", f"no registered agent named {to[len('name:'):]!r}"
+                )
+            if len(matches) > 1:
+                candidates = ", ".join(
+                    f"{match.get('id')} ({match.get('address')})" for match in matches
+                )
+                raise CrossMessageError(
+                    "ambiguous_name",
+                    f"name matches {len(matches)} agents: {candidates}",
+                )
+            target = parse_target(f"id:{matches[0]['id']}")
+        else:
+            target = parse_target(to)
+        if self._credential:
+            request_id = uuid.uuid4().hex
+            frame = build_send(
+                target=target,
+                kind=kind,
+                body=body,
+                text=message,
+                thread_id=thread_id or None,
+                reply_to=reply_to or None,
+                expires_at=expires_at,
+                ack_required=ack_required,
+                request_id=request_id,
+            )
+            loop = asyncio.get_running_loop()
+            future: asyncio.Future[dict[str, Any]] = loop.create_future()
+            self._send_results[request_id] = future
+            try:
+                await self._send_frame(frame)
+                result = await asyncio.wait_for(
+                    future, timeout=DEFAULT_SEND_RESULT_SECONDS
+                )
+            except asyncio.TimeoutError as exc:
+                self._send_results.pop(request_id, None)
+                raise CrossMessageError(
+                    "unknown", "timed out waiting for send_result from the hub"
+                ) from exc
+            except Exception:
+                self._send_results.pop(request_id, None)
+                raise
+            if result.get("status") == "rejected":
+                code = result.get("code")
+                message_text = result.get("message")
+                raise CrossMessageError(
+                    code if isinstance(code, str) else "rejected",
+                    message_text if isinstance(message_text, str) else "send rejected",
+                )
+            return result
+
         frame = build_send(
             target=target,
             kind=kind,
@@ -591,8 +848,88 @@ class HubClient:
             before = self._error_seq
             await self._send_frame(frame)
             if not confirm:
-                return
+                return None
             await self._await_send_error(target, before, self._send_confirm_timeout)
+        return None
+
+    async def rename(self, name: str) -> dict[str, Any]:
+        """Rename this agent; the hub closes the socket and the supervisor
+        reconnects with the stable id and the new name."""
+
+        if not self._credential:
+            raise CrossMessageError(
+                "not_authorized", "rename requires a v2 per-agent credential"
+            )
+        request_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._rename_waiters[request_id] = future
+        try:
+            await self._send_frame(build_rename(name, request_id=request_id))
+            result = await asyncio.wait_for(future, timeout=DEFAULT_SEND_RESULT_SECONDS)
+        except asyncio.TimeoutError as exc:
+            self._rename_waiters.pop(request_id, None)
+            raise CrossMessageError("unknown", "timed out waiting for rename_result") from exc
+        except Exception:
+            self._rename_waiters.pop(request_id, None)
+            raise
+        if result.get("status") != "renamed":
+            code = result.get("code")
+            message_text = result.get("message")
+            raise CrossMessageError(
+                code if isinstance(code, str) else "rejected",
+                message_text if isinstance(message_text, str) else "rename rejected",
+            )
+        address = result.get("address")
+        if isinstance(address, str):
+            parts = address.split("/")
+            if len(parts) == 3:
+                self.identity = Identity(
+                    machine=parts[0],
+                    harness=parts[1],
+                    name=parts[2],
+                    cwd=self.identity.cwd,
+                )
+        self._save_state()
+        return result
+
+    async def lookup(
+        self,
+        name: str,
+        *,
+        machine: str | None = None,
+        harness: str | None = None,
+        limit: int | None = None,
+        since: int | None = None,
+        until: int | None = None,
+    ) -> dict[str, Any]:
+        if not self._credential:
+            raise CrossMessageError(
+                "not_authorized", "lookup requires a v2 per-agent credential"
+            )
+        request_id = uuid.uuid4().hex
+        loop = asyncio.get_running_loop()
+        future: asyncio.Future[dict[str, Any]] = loop.create_future()
+        self._lookup_waiters[request_id] = future
+        try:
+            await self._send_frame(
+                build_lookup(
+                    name,
+                    machine=machine,
+                    harness=harness,
+                    limit=limit,
+                    since=since,
+                    until=until,
+                    request_id=request_id,
+                )
+            )
+            return await asyncio.wait_for(future, timeout=DEFAULT_SEND_RESULT_SECONDS)
+        except asyncio.TimeoutError as exc:
+            self._lookup_waiters.pop(request_id, None)
+            raise CrossMessageError("unknown", "timed out waiting for lookup_result") from exc
+        except Exception:
+            self._lookup_waiters.pop(request_id, None)
+            raise
 
     async def _await_send_error(
         self, target: Mapping[str, Any], before: int, timeout: float

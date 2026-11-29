@@ -27,9 +27,12 @@ from typing import Any
 from .client import HubClient
 from .protocol import (
     CrossMessageError,
+    codecs_from_env,
+    credential_from_env,
     format_envelope,
     hub_from_env,
     identity_from_env,
+    rooms_from_env,
     token_from_env,
     validate_message_id,
     validate_room_name,
@@ -40,10 +43,18 @@ from .spool import Spool, default_spool_dir
 
 def _make_client() -> HubClient:
     token = token_from_env()
-    if not token:
-        raise CrossMessageError("config", "CM_TOKEN is not set")
+    credential = credential_from_env()
+    if not token and not credential:
+        raise CrossMessageError("config", "CM_CREDENTIAL or CM_TOKEN is not set")
     identity = identity_from_env()
-    return HubClient(hub_from_env(), token, identity)
+    return HubClient(
+        hub_from_env(),
+        token,
+        identity,
+        credential=credential,
+        codecs=codecs_from_env(credential=credential),
+        rooms=rooms_from_env(),
+    )
 
 
 async def _connected(client: HubClient, timeout: float = 10.0) -> HubClient:

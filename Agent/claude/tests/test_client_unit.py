@@ -86,3 +86,14 @@ def test_check_welcome_rejects_bad_codec_and_missing_id() -> None:
 
 def test_check_welcome_accepts_v1_json() -> None:
     assert check_welcome({"protocol": 1, "codec": "json", "agent_id": "id"}) == "json"
+
+
+def test_check_welcome_accepts_v2_msgpack() -> None:
+    assert (
+        check_welcome(
+            {"protocol": 2, "codec": "msgpack", "agent_id": "id"},
+            expected_protocol=2,
+            allow_msgpack=True,
+        )
+        == "msgpack"
+    )

@@ -32,8 +32,11 @@ from .protocol import (
     Identity,
     PROTOCOL_VERSION,
     UNTRUSTED_MESSAGE_PREFIX,
+    codecs_from_env,
+    credential_from_env,
     hub_from_env,
     identity_from_env,
+    rooms_from_env,
     token_from_env,
     validate_message_id,
     validate_room_name,
@@ -303,8 +306,9 @@ def _build_runtime() -> Runtime:
     except OSError as exc:
         runtime.spool_error = f"cannot create spool directory: {exc}"
     token = token_from_env(env)
-    if not token:
-        runtime.config_error = "CM_TOKEN is not set"
+    credential = credential_from_env(env)
+    if not token and not credential:
+        runtime.config_error = "CM_CREDENTIAL or CM_TOKEN is not set"
     else:
         try:
             runtime.client = HubClient(
@@ -312,6 +316,9 @@ def _build_runtime() -> Runtime:
                 token,
                 identity,
                 on_message=runtime.record_message,
+                credential=credential,
+                codecs=codecs_from_env(env, credential=credential),
+                rooms=rooms_from_env(env),
             )
         except CrossMessageError as exc:
             runtime.config_error = runtime.config_error or f"invalid CM_HUB: {exc}"
@@ -540,10 +547,11 @@ async def cm_list_agents(filter: str = "") -> str:
         "the peer is offline), `room:<name>`, or `broadcast`. `ack` is \"true\" by "
         "default; set \"false\" for an ephemeral direct message. Room messages are "
         "always acknowledged and broadcast is online-only. A target-specific hub "
-        "error observed within the confirmation window (for example "
-        "`unknown_agent` or `not_joined`) is returned as an `error:` string "
-        "instead of `sent`; the hub has no positive send acknowledgement. "
-        + SECURITY_NOTE
+        "`name:short` also resolves through lookup and requires exactly one "
+        "match; `ambiguous_name` lists the candidates. With a v2 credential the "
+        "tool returns the hub's positive `send_result`; a rejected result is an "
+        "`error:` string. The v1 shared-token path reports `sent` after observing "
+        "no target-specific error. " + SECURITY_NOTE
     )
 )
 async def cm_send(
@@ -557,14 +565,81 @@ async def cm_send(
     try:
         client = _require_client(runtime)
         ack_required = _parse_bool(ack, "ack")
-        await client.send(
+        result = await client.send(
             to,
             message,
             thread_id=thread_id or None,
             reply_to=reply_to or None,
             ack_required=ack_required,
         )
-        return "sent"
+        if result is None:
+            return "sent"
+        return json.dumps(
+            {"status": "sent", "send_result": result},
+            ensure_ascii=False,
+            indent=2,
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _tool_error(exc)
+
+
+@server.tool(
+    description=(
+        "Rename this agent on the CrossMessage bus. The stable agent id, inbox, "
+        "and room cursors are preserved; the hub closes the socket and the "
+        "adapter reconnects under the new name. Claude Code's native `/rename` "
+        "is mirrored automatically. " + SECURITY_NOTE
+    )
+)
+async def cm_rename(name: str) -> str:
+    runtime = _get_runtime()
+    try:
+        client = _require_client(runtime)
+        result = await client.rename(name)
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    except Exception as exc:  # noqa: BLE001
+        return _tool_error(exc)
+
+
+@server.tool(
+    description=(
+        "Look up registered agents by short name and return id/address/machine/"
+        "harness/online/wakeable. Defaults to the newest three matches; use "
+        "`limit` (1-100), `since`/`until` (epoch ms), or machine/harness filters "
+        "to narrow. Then send to the returned `id:<uuid>`. " + SECURITY_NOTE
+    )
+)
+async def cm_lookup(
+    name: str,
+    machine: str = "",
+    harness: str = "",
+    limit: str = "3",
+    since: str = "",
+    until: str = "",
+) -> str:
+    runtime = _get_runtime()
+    try:
+        client = _require_client(runtime)
+        try:
+            limit_value = int(limit) if limit else 3
+        except ValueError as exc:
+            raise CrossMessageError("invalid_argument", "limit must be an integer") from exc
+        try:
+            since_value = int(since) if since else None
+            until_value = int(until) if until else None
+        except ValueError as exc:
+            raise CrossMessageError(
+                "invalid_argument", "since/until must be epoch milliseconds"
+            ) from exc
+        result = await client.lookup(
+            name,
+            machine=machine or None,
+            harness=harness or None,
+            limit=limit_value,
+            since=since_value,
+            until=until_value,
+        )
+        return json.dumps(result, ensure_ascii=False, indent=2)
     except Exception as exc:  # noqa: BLE001
         return _tool_error(exc)
 

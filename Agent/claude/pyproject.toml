@@ -11,6 +11,7 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "mcp>=2.3,<3",
+  "msgpack>=1.0,<2",
   "websockets>=12,<16",
 ]
 
