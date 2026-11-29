@@ -73,16 +73,19 @@ pub async fn lookup(
         .filter(|record| query.harness.as_deref().is_none_or(|h| record.harness == h))
         .filter(|record| query.since.is_none_or(|since| record.last_seen >= since))
         .filter(|record| query.until.is_none_or(|until| record.last_seen <= until))
-        .map(|record| WireLookupMatch {
-            online: state.registry.get(record.id).is_some(),
-            id: record.id,
-            address: record.address,
-            machine: record.machine,
-            harness: record.harness,
-            name: record.name,
-            wakeable: false,
-            host: None,
-            last_seen: record.last_seen,
+        .map(|record| {
+            let (wakeable, host) = crate::host::wake_metadata(&state, record.id);
+            WireLookupMatch {
+                online: state.registry.get(record.id).is_some(),
+                id: record.id,
+                address: record.address,
+                machine: record.machine,
+                harness: record.harness,
+                name: record.name,
+                wakeable,
+                host,
+                last_seen: record.last_seen,
+            }
         })
         .collect();
     matches.sort_by(|a, b| b.last_seen.cmp(&a.last_seen).then_with(|| a.id.cmp(&b.id)));
