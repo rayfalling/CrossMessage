@@ -167,6 +167,8 @@ Details — message shapes, framing, `expires_at` (i64 ms), and the `codecs` fie
 
 ## Roadmap
 
+### v1 — complete
+
 - [x] Protocol v1 — stable (frozen for this phase)
 - [x] Hub implementation — implemented
 - [x] Claude Code adapter (Python MCP server + `UserPromptSubmit`/`Stop` hooks) — implemented
@@ -174,6 +176,19 @@ Details — message shapes, framing, `expires_at` (i64 ms), and the `codecs` fie
 - [x] DeepSeek Harness adapter (TypeScript Cordis plugin) — implemented
 - [x] Two-machine validation (Windows <-> Linux, Claude Code on both ends, reverse SSH tunnel) — completed 2026-11-29
 - [x] DSH-side validation (DSH desktop on Windows <-> Claude Code on Linux, including active push) — completed 2026-11-29
+
+### v2 — planned
+
+- [ ] MessagePack negotiation in both adapters (`@msgpack/msgpack` for DSH)
+- [ ] Positive send confirmation (synchronous ack) — persisted 10-minute dedupe
+- [ ] Per-address / per-agent credentials — HMAC-SHA-256 with a server pepper; static config plus opt-in online enrollment
+- [ ] Agent rename and lookup by name — runtime rename with a stable agent id (native in Claude Code, a DSH skill for DSH); look up a short name to its uuid and machine (offline included, newest three by default or a time window), then send to it or wake it through a remote host
+- [ ] Remote-host agent on controlled machines (Rust) — starts supported agents in headless mode by default; registers itself with the Hub and accepts commands to launch agents, which auto-join a specified room
+- [ ] v1 compatibility window — `dual` mode for 30 days, then `per-agent` only
+
+### Lowest priority
+
+- [ ] Hub web UI to track remote headless agent execution status
 
 ## Security
 

@@ -167,6 +167,8 @@ npm run build
 
 ## 路线图
 
+### v1 —— 已完成
+
 - [x] Protocol v1 —— 稳定（本阶段冻结）
 - [x] Hub 实现 —— 已实现
 - [x] Claude Code adapter（Python MCP server + `UserPromptSubmit`/`Stop` hooks）—— 已实现
@@ -174,6 +176,19 @@ npm run build
 - [x] DeepSeek Harness adapter（TypeScript Cordis plugin）—— 已实现
 - [x] 双机验证（Windows <-> Linux，两端均为 Claude Code，SSH 反向隧道）—— 2026-11-29 完成
 - [x] DSH 侧验证（Windows DSH Desktop <-> Linux Claude Code，含主动推送）—— 2026-11-29 完成
+
+### v2 —— 规划中
+
+- [ ] 两个适配器协商 MessagePack（DSH 引入 `@msgpack/msgpack`）
+- [ ] 发送正向确认（同步 ack）—— 持久化去重 10 分钟
+- [ ] 每地址 / 每 agent 凭证 —— HMAC-SHA-256 + 服务端 pepper；静态配置与按需开启的在线 enrollment 混合
+- [ ] Agent 重命名与按名查询 —— 支持运行时 rename 且 agent id 保持不变（Claude Code 原生支持，DSH 提供 Skill）；可按短名查询 uuid 与所在机器（离线也显示，默认最新 3 个或指定时间窗口），并发送消息或通过远程代理唤醒
+- [ ] 被控机 Rust 代理 —— 按远程命令启动受支持的 Agent（默认 headless 模式）；代理向 Hub 注册自身并提供远程启动命令，启动的 Agent 自动加入指定 Room
+- [ ] v1 兼容期 —— `dual` 模式固定 30 天，之后仅 `per-agent`
+
+### 最低优先级
+
+- [ ] Hub 网页追踪远端 headless Agent 执行状态
 
 ## 安全
 
