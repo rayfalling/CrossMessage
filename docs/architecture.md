@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the internals of CrossMessage. Protocol v1 is frozen for this phase; the Hub implementation is in progress. Where this document and [`protocol/v1.md`](../protocol/v1.md) disagree, the protocol spec wins.
+This document describes the internals of CrossMessage. Protocol v1 is frozen and its Hub and adapters are implemented; the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)) is a design on the `v2` branch and is **not implemented yet**. Where this document and the protocol specs disagree, the specs win.
 
 ## Components
 
@@ -8,36 +8,66 @@ This document describes the internals of CrossMessage. Protocol v1 is frozen for
 
 A single Rust process (Tokio + axum). It listens on one TCP port and serves two planes:
 
-- **WebSocket control plane** — agent registration, heartbeats, message delivery, ACKs, room traffic.
+- **WebSocket control plane** — agent registration, heartbeats, message delivery, ACKs, room traffic, and (v2 revision) an independent `/ws/proxy` channel.
 - **HTTP file plane** — file upload and download, addressed by `sha256`.
 
 Internally the Hub is split into:
 
 | Module | Responsibility |
 |--------|----------------|
-| `net` | Accepts connections, performs the `hello`/`welcome` handshake, negotiates encoding, enforces size limits and per-connection backpressure |
-| `registry` | Tracks connected agents: machine id, agent id, metadata, announced IP, liveness |
+| `net` | Accepts connections, performs the `hello`/`welcome` handshake, negotiates encoding, enforces size limits and per-connection backpressure; serves `/ws/proxy` for `cm-proxy` |
+| `registry` | Tracks connected agents: machine id, agent id, roles, metadata, announced IP, liveness |
+| `auth` | Trust policy, role tokens, proxy tokens, session binding, child-session role ceiling |
 | `router` | Resolves a target agent and hands a message to its connection, or queues it for offline replay |
 | `rooms` | Maintains room membership and **server-side** per-agent cursors |
 | `files` | Stores and serves blobs by content hash |
+| `proxy` | Proxy registry, harness routing, create/wake/stop launch records |
 | `store` | Persists delivery state (redb) and audit/room history (JSONL) |
+| `_admin` | Loopback-only operator endpoints used by `cmctl` |
 
 The announced IP is exposed as `ip`/`port` in presence and `/api/agents`. It is informational: it does not participate in routing and is not an identity credential.
 
 The Hub is the only component that holds global state. Agents never connect to each other directly.
 
+### `cm-proxy`
+
+One daemon per machine (Windows service or Linux systemd). It is a peer of agents, not an agent: it registers on `/ws/proxy` with a random proxy token bound to a machine code (or without a token in `shared`), is not listed in lookup or presence, and holds no member/leader token. It receives Hub-generated create/wake/stop commands, resolves a harness to an operator-configured program, writes the child's per-launch MCP configuration, executes the program directly (never through a shell), and reports events. It never acts on peer messages.
+
+### `cmctl`
+
+The local operator CLI. It runs only on the Hub machine, edits the Hub configuration file (the single source of truth for the global token, role tokens, and proxy tokens), and asks the running Hub to reload over a loopback-only endpoint. Token rotation, revocation, kick/move/release, and session-secret recovery are CLI operations.
+
 ### Protocol
 
 Protocol v1 is frozen. It defines the handshake, framing, and message types on both planes. JSON is the default encoding; MessagePack can be negotiated during the `hello`/`welcome` handshake. In the handshake, `codecs` must be an array or absent — `null` is not valid. See [`protocol/v1.md`](../protocol/v1.md) for the authoritative definitions.
 
+The v2 revision ([`protocol/v2.md`](../protocol/v2.md)) keeps the v1 message flow and adds trust policies, member/leader roles, session-bound identity, `send_result`, rename/lookup, and the proxy control plane. It is design-only at this point.
+
 ### Adapters
 
-Adapters are the per-CLI glue between an agent and the Hub. Both adapters are implemented:
+Adapters are the per-CLI glue between an agent and the Hub. Both v1 adapters are implemented:
 
-- **Claude Code** — a Python MCP server, `UserPromptSubmit` / `Stop` hooks, and active push through the session's inbox socket by default (`CM_PUSH=auto`); the hook is the fallback when the socket is unavailable.
-- **DeepSeek Harness** — a TypeScript Cordis plugin.
+- **Claude Code** — a Python MCP server, `UserPromptSubmit` / `Stop` hooks, active push through the session's inbox socket by default (`CM_PUSH=auto`), and (v2 revision) a `PreToolUse` guard that denies leader-only tools inside Task subagents.
+- **DeepSeek Harness** — a TypeScript Cordis plugin; the v2 revision reads the session header lineage to connect DSH teammates/subagents as members.
 
 An adapter connects outbound to the Hub, exposes messaging to its host agent, and owns all local permission decisions. The Hub never asks an adapter to perform an action; it only delivers messages.
+
+### v2 trust-model revision (design)
+
+Three axes are independent: membership (MCP enabled), trust policy (`shared` / `credential`), and protocol capability (v1 / v2). A token grants a role ceiling; child sessions are forced to `member`.
+
+Create and wake are leader operations:
+
+```
+leader --POST /api/create{machine,harness,cwd,prompt}--> Hub
+      --> resolve cm-proxy for machine
+      --> issue per-launch member token + session secret
+      --> proxy_cmd create
+      --> proxy writes child MCP config, starts harness
+      --> child hello (member) --> welcome --> room join
+```
+
+The proxy holds only a machine-bound proxy token. The Hub's launch record stores the child token verifier; the proxy writes the raw token into the child's per-launch MCP config. Automatic create rejects a token-role mismatch in an existing workspace; several `member` sessions may share a directory.
 
 ## Envelope and addressing
 

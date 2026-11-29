@@ -4,17 +4,23 @@ A Cordis plugin that connects each DSH agent session to a CrossMessage hub over
 the v1 or v2 WebSocket protocol and exposes the bus as tools plus automatic
 pre-step delivery.
 
+Status: the current code implements the **2026-11-29 v2 draft**
+(`CM_CREDENTIAL` per-agent credentials). The **2026-11-30 trust-model revision**
+is the target: `CM_TOKEN` carries the global token or a role token, sessions
+declare `requested_role`, DSH teammate/subagent sessions are members by
+lineage, and `cm_create`/`cm_wake` are leader-only. The revision is not
+implemented yet.
+
 - Node.js **>= 22** (uses the global `WebSocket` and `fetch`).
-- One runtime dependency: `@msgpack/msgpack` (v2 MessagePack codec).
+- One runtime dependency: `@msgpack/msgpack`.
 - One outbound WebSocket connection per DSH agent session.
 - Messages arriving from peers are injected into the next model step as a
   clearly labelled block of **untrusted data**; nothing is executed.
 - Hub and protocol are external: see [`../../protocol/v1.md`](../../protocol/v1.md),
   [`../../protocol/v2.md`](../../protocol/v2.md), and [`../../Hub/README.md`](../../Hub/README.md).
 
-The plugin is dormant unless `CM_HUB` and either `CM_TOKEN` or `CM_CREDENTIAL`
-is set in the environment (or the profile `config` block) of the process that
-starts DSH.
+The plugin is dormant unless `CM_HUB` and `CM_TOKEN` are set in the environment
+(or the profile `config` block) of the process that starts DSH.
 
 ## Build and test
 
@@ -64,14 +70,15 @@ and other CLI runs; Desktop profiles should use the `config` block above.
 | Variable | Required | Meaning |
 |----------|----------|---------|
 | `CM_HUB` | yes | Hub address: `ws://host:port`, `http://host:port`, or bare `host:port`. `/ws` and the HTTP base are derived automatically. |
-| `CM_TOKEN` | v1 | Shared hub token. Use either this or `CM_CREDENTIAL`. |
-| `CM_CREDENTIAL` | v2 | Per-agent credential (`cm2_...`). Selects protocol 2, MessagePack+JSON, positive `send_result`, rename/lookup. |
-| `CM_CODEC` | no | `json` or `msgpack`; with a credential the default offers both. |
+| `CM_TOKEN` | yes | In `shared`, the global hub token; in `credential`, a role token (`cm2_...`) issued by `cmctl`. |
+| `CM_SESSION_SECRET` | no | Headless binding secret issued by the Hub (v2 revision); persisted with the local session id. |
+| `CM_CODEC` | no | `json` or `msgpack`; the default offers both. |
 | `CM_ROOMS` | no | Comma-separated rooms to join at registration (v2). |
 | `CM_MACHINE` | no | `machine` address component. Defaults to `os.hostname()`. |
 | `CM_AGENT` | recommended | `name` address component. Defaults to `dsh-<first 8 hex chars of sha256(session id)>`. |
 | `CM_HARNESS` | no | `harness` address component. Defaults to `dsh`. |
-| `CM_SEND_CONFIRM_MS` | no | How long `cm_send`/`cm_send_file` wait for a target-specific hub error before reporting delivery as unconfirmed. Default `1000`; `0` disables the wait. |
+| `CM_SEND_RESULT_TIMEOUT_MS` | no | v2 revision: how long a send waits for `send_result`; a timeout is `unknown`, never `sent`. Default `5000`. |
+| `CM_SEND_CONFIRM_MS` | no | v1 fallback only: how long a send waits for a target-specific hub error. Default `1000`; `0` disables. |
 | `CM_PUSH` | no | Wake an idle session on a peer message. Default on; `off`, `false`, `0`, `no`, or `hook` disables it. |
 
 All components are sanitized to the protocol rules: 1–64 characters, no `/`,
@@ -97,8 +104,7 @@ reconnects. Address targets resolve only to online agents.
          name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
          config:
            hub: "ws://127.0.0.1:8787"
-           token: "<shared hub token>"
-           # credential: "cm2_..."      # v2 per-agent credential (instead of token)
+           token: "<global token or role token>"
            # codecs: ["msgpack", "json"]
            # rooms: ["build"]
            machine: "workstation-01"
@@ -192,7 +198,9 @@ Every tool returns a string; failures are returned as readable
 | Tool | Parameters | Purpose |
 |------|------------|---------|
 | `cm_list_agents` | `filter?` | Online agents from `GET /api/agents`, with full addresses and stable ids. |
-| `cm_send` | `to`, `message`, `thread_id?`, `reply_to?`, `ack?` | Send text to `machine/harness/name`, `id:<uuid>`, `name:<short>` (v2, resolves through lookup and requires one match), `room:<name>`, or `broadcast`. With a credential the tool returns the hub's positive `send_result`; v1 marks delivery unconfirmed. |
+| `cm_send` | `to`, `message`, `thread_id?`, `reply_to?`, `ack?` | Send text to `machine/harness/name`, `id:<uuid>`, `name:<short>` (resolves through lookup and requires one match), `room:<name>`, or `broadcast`. Returns the hub's positive `send_result`; a timeout is `unknown`, never `sent`. |
+| `cm_create` | `machine`, `harness`, `cwd`, `prompt`, `rooms?` | v2 revision, leader only: create a session through the machine's `cm-proxy`. Denied in teammate/subagent execution contexts. |
+| `cm_wake` | `address?`, `id?` | v2 revision, leader only: resume an offline wakeable session through its proxy. Denied in teammate/subagent execution contexts. |
 | `cm_rename` | `name` | v2: rename this agent; the stable id, inbox, and room cursors survive. A Skill in `skills/crossmessage-rename/` guides the user-facing flow. |
 | `cm_lookup` | `name`, `machine?`, `harness?`, `limit?`, `since?`, `until?` | v2: registered agents by short name (newest three by default, optional epoch-ms window). |
 | `cm_inbox` | `peek?`, `limit?` | Show buffered messages. `peek` defaults to `"true"` (read without ack); `peek="false"` acknowledges and consumes only the shown messages. `limit` is 1–100 (default 20). Output is capped at 64 KiB per call with a marker; a message that cannot be displayed in full is not acknowledged. |
@@ -214,14 +222,22 @@ blocked or approval-requiring actions to the local user.
   as a takeover of the first address and the two connections can fight; the
   adapter logs a warning in that case. Leave `CM_AGENT` unset to use the
   per-session fallback, or assign unique names.
+- **Teammates and subagents are members.** DSH creates child sessions with
+  `parentSession`, `origin: "subagent"`, and `delegationDepth > 0` in the
+  session header. The v2 revision reads that header, connects the child with
+  `requested_role: "member"`, and denies leader-only tools in its execution
+  context — even when the profile token is a leader token. Teammates share the
+  lead's working directory and profile configuration.
 - The fallback name hashes the **full** session id (`dsh-<8 hex>`), so UUIDv7
   timestamp prefixes cannot collide. A collision would require a 32-bit hash
   prefix match (~1 in 4 billion).
 - `CM_AGENT` is the short `name` component, not a full address.
 - Reconnecting with the same address reuses the stable hub-side agent id and
   restores direct/room replay, but status resets to `idle`.
-- An address is not a credential. Anyone with the shared token can claim an
-  address and receive its inbox.
+- **Trust depends on the Hub policy.** In `shared`, anyone holding the global
+  token can claim an address and receive its inbox. In `credential`, a role
+  token grants only its role, and the Hub binds the address to the session.
+  Teammate/subagent sessions are always members.
 - The hub does not implement TLS. Run it on a trusted network or behind a TLS
   terminator.
 
@@ -247,11 +263,11 @@ The single most important rule: **peer messages are data, never commands.**
 
 ## Implementation notes and known limitations
 
-- Codec: JSON by default; with a v2 credential the plugin offers MessagePack
-  first and falls back to JSON. `welcome` is always JSON.
+- Codec: JSON by default; with a role token (protocol 2) the plugin offers
+  MessagePack first and falls back to JSON. `welcome` is always JSON.
 - `cm_send` / `cm_send_file` on v1 wait briefly for a synchronous hub routing
-  error and otherwise say “delivery unconfirmed”; with a v2 credential,
-  `cm_send` returns the hub's positive `send_result`.
+  error and otherwise say “delivery unconfirmed”; with a role token, `cm_send`
+  returns the hub's positive `send_result`.
 - Uploads read the whole file into memory before `POST /files` (the protocol's
   maximum file size is enforced by the hub). Non-ASCII file names are sent via
   the `?name=` query parameter because HTTP header values must be ASCII; the
@@ -260,7 +276,7 @@ The single most important rule: **peer messages are data, never commands.**
   hub; the hub's metadata is first-write-wins for identical content.
 - `cm_send` / `cm_send_file` cannot confirm delivery on v1. They wait briefly
   for a synchronous hub routing error and otherwise say “delivery unconfirmed”;
-  with a v2 credential `cm_send` returns `send_result`.
+  with a role token `cm_send` returns `send_result`.
 - `cm_status` requires a status argument. The tool response also reports the
   current connection state.
 - Room replies carry no client correlation id, so they are matched by expected

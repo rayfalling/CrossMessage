@@ -1,5 +1,12 @@
 # Example: two agents across two machines
 
+> **v1 shared-token walkthrough.** This document records the validated v1
+> deployment. The v2 trust-model revision (`protocol/v2.md`) changes
+> authentication to `shared` / `credential` trust policies with member/leader
+> roles, binds addresses to sessions, replaces the remote host with `cm-proxy`,
+> and adds the local `cmctl` operator CLI. It remains useful for a `shared`
+> deployment; use `protocol/v2.md` for the revised flow.
+
 This walkthrough connects **Claude Code on Windows** (machine A) to **DeepSeek Harness on macOS or Linux** (machine B) through one Hub, then exchanges direct messages in both directions, a room message, and a file.
 
 The adapters are implemented, and this procedure was run end-to-end on 2026-11-29 (see [Validation record](#validation-record-2026-11-29)). Anything in angle brackets is a placeholder, and any path that points at a checkout is local to your machine — adjust it to your clone location.

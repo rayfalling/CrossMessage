@@ -1,10 +1,19 @@
 # `cm-hub` — CrossMessage hub
 
 Rust 2024 / Tokio / axum implementation of the hub described in
-[`../protocol/v1.md`](../protocol/v1.md) and [`../protocol/v2.md`](../protocol/v2.md).
-One TCP port serves the WebSocket control plane (`/ws`), file upload/download,
-`/health`, `/api/agents`, v2 lookup/credential/host endpoints, and the remote
-host control plane.
+[`../protocol/v1.md`](../protocol/v1.md) and the revised
+[`../protocol/v2.md`](../protocol/v2.md).
+
+Status: the current code implements the **2026-11-29 v2 draft** (per-agent
+credentials, `dual`/`per-agent` modes, admin authorization, `cm-host`). The
+**2026-11-30 trust-model revision** is the target: two trust policies
+(`shared` / `credential`), member/leader roles, session-bound identity,
+`cm-proxy`, and a local operator CLI. The revision is not implemented yet.
+
+One TCP port serves the WebSocket control plane (`/ws`), the proxy control
+channel (`/ws/proxy`), file upload/download, `/health`, `/api/agents`,
+`/api/lookup`, create/stop/wake endpoints, and loopback-only `/_admin/*`
+operator endpoints.
 
 ## Build, run, test
 
@@ -23,10 +32,6 @@ From the repository root, point cargo at this manifest:
 cargo run --manifest-path Hub/Cargo.toml -- --config Hub/hub.example.toml
 ```
 
-> The repository does not yet contain a workspace-level `Cargo.toml`, so the
-> literal `cargo run -- --config Hub/hub.example.toml` only works once such a
-> workspace root exists (or from `Hub/` with a path relative to it).
-
 Check liveness:
 
 ```sh
@@ -37,34 +42,74 @@ curl http://127.0.0.1:8787/health
 `CM_HUB_TOKEN`, before exposing the listener. Precedence is CLI > environment >
 TOML > defaults.
 
-## Configuration
+## Configuration (v2 revision target)
 
-| Section     | Keys                                                                 |
-| ----------- | -------------------------------------------------------------------- |
-| `[server]`  | `bind`, `data_dir`                                                   |
-| `[auth]`    | `mode` (`shared`/`dual`/`per-agent`), `token`, `pepper`, `enrollment`, `[[auth.credentials]]` (`address`, `role`, `hmac_sha256`, `expires_at`) |
-| `[limits]`  | `max_message_bytes`, `max_file_bytes`, `hello_timeout_ms`, `outbound_queue`, `outbound_queue_bytes`, `max_connections`, `send_result_ttl_ms` |
-| `[heartbeat]` | `interval_ms` (server sweep cadence), `timeout_ms` (drop after silence) |
+| Section | Keys |
+| ------- | ---- |
+| `[server]` | `bind`, `data_dir` |
+| `[auth]` | `trust` (`shared` / `credential`), `pepper`, `token` (shared global token) |
+| `[[auth.tokens]]` | `id`, `role` (`member` / `leader`), `hmac_sha256`, `revoked` — credential mode only |
+| `[[auth.proxies]]` | `id`, `machine`, `machine_code`, `hmac_sha256`, `revoked` — credential mode only |
+| `[limits]` | `max_message_bytes`, `max_file_bytes`, `hello_timeout_ms`, `outbound_queue`, `outbound_queue_bytes`, `max_connections`, `send_result_ttl_ms` |
+| `[heartbeat]` | `interval_ms`, `timeout_ms` |
 | `[retention]` | `inbox_ttl_ms`, `max_inbox_per_agent`, `room_history_max`, `file_ttl_ms` |
+
+There is no `enrollment`, no `dual` mode, and no credential `expires_at`.
+Tokens and proxy tokens are issued and revoked by `cmctl`; the config file is
+the single source of truth.
 
 `data_dir` defaults to `Hub/data` relative to the process working directory.
 Runtime state: `hub.redb`, `files/<sha256>`, `logs/rooms/<room>-<hash8>.jsonl`,
-`logs/audit-YYYYMMDD.jsonl`, `tmp/`. A retention sweep runs every 60 seconds.
+`logs/audit-YYYYMMDD.jsonl`, `tmp/`, and `admin.secret` (loopback operator
+secret, mode 0600). A retention sweep runs every 60 seconds.
+
+## HTTP and WebSocket surface (v2 revision target)
+
+| Path | Auth | Purpose |
+| ---- | ---- | ------- |
+| `/health` | none | Liveness and counters |
+| `/ws` | global token or role token | Agent control plane |
+| `/ws/proxy` | proxy token (or none in `shared`) | `cm-proxy` control channel |
+| `/api/agents` | any member/leader | Online/bound agent snapshot |
+| `/api/lookup` | any member/leader | Lookup by short name |
+| `/api/create` | leader | Create a session through a machine's proxy |
+| `/api/launches/{id}/stop` | leader | Stop a created session |
+| `/api/agents/{id}/wake` | leader | Resume an offline wakeable session |
+| `/files` | any member/leader | Upload |
+| `/files/{file_id}` | any member/leader | Download by sha256 |
+| `/_admin/*` | loopback + local admin secret | reload, list, kick/unkick, release, reset/reissue-session, move |
+
+Removed relative to the 2026-11-29 draft: `/api/authorize*`, `/api/enroll`,
+`/api/credentials/*`, `/api/hosts/*`, and every admin-credential path.
+
+## Module map
 
 | Path | Purpose |
 | ---- | ------- |
 | `src/main.rs` | CLI entry point (`cm-hub`) |
 | `src/lib.rs` | `Hub`, `AppState`, startup |
 | `src/config.rs` | TOML + env + CLI configuration |
-| `src/auth.rs` | v2 credentials, roles, authorization records |
-| `src/host.rs` | Remote-host registry and launch records |
-| `src/protocol/` | Frames, envelopes, codec negotiation |
-| `src/net/` | WebSocket handler, connection state machine, heartbeat, retention |
-| `src/http/` | Health, agents, lookup, move, authorize, credentials, files, hosts |
+| `src/auth.rs` | Trust policies, role tokens, proxy tokens, session binding |
+| `src/net/` | WebSocket handler, handshake, heartbeat, retention, `/ws/proxy` |
+| `src/http/` | Health, agents, lookup, create/stop/wake, loopback operator |
 | `src/store/` | redb persistence and JSONL audit/room logs |
-| `src/registry.rs`, `src/rooms.rs`, `src/router.rs` | Presence, membership, routing, byte budgets |
-| `tests/` | Integration tests (WebSocket + HTTP), retention, fixtures and JSON Schema validation |
+| `src/registry.rs`, `src/rooms.rs`, `src/router.rs` | Presence, membership, routing |
+| `src/proxy.rs` | Proxy registry, harness routing, launch records (replaces `host.rs`) |
+| `tests/` | Integration tests, retention, fixtures, schema validation |
 
-`protocol/schema/` and `protocol/fixtures/` at the repository root are parsed by
+`protocol/schema/` and `protocol/fixtures/` are parsed by
 `tests/protocol_fixtures.rs` and validated with `jsonschema` by
-`tests/schema_validation.rs`, so documentation fixtures cannot drift silently.
+`tests/schema_validation.rs`; v1 fixtures stay authoritative until the v2
+revision's schemas land.
+
+## Security notes
+
+- `shared` is a trusted-LAN policy: every connection is a leader and can speak
+  as any address. `credential` uses role tokens; an address is bound to a
+  session and cannot be claimed by another session.
+- Child sessions are members by lineage, even with a leader token.
+- `cm-proxy` holds only a machine-bound proxy token; it never holds a
+  member/leader token and never interprets a peer message as a command.
+- `cmctl` is local-only; the configuration file is the source of truth and the
+  loopback admin endpoints require `admin.secret`.
+- The Hub does not implement TLS.

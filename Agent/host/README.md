@@ -1,62 +1,41 @@
-# CrossMessage remote host (`cm-host`)
+# Deprecated: `cm-host` (remote-host daemon)
 
-`cm-host` is the daemon that runs on a controlled machine. It connects outbound
-to the Hub with a `host`-role credential, registers its launch templates, and
-executes only those templates when the Hub sends a `host_cmd`. Peer messages
-never trigger a launch: the control plane is Hub-generated from an admin HTTP
-request (or an authorized wake).
+**Status: deprecated and removed by the v2 trust-model revision (2026-11-30).**
+The code in this directory implements the superseded 2026-11-29 design: a
+privileged `host`-role agent that holds a Hub credential and launches templates.
+The `host` role no longer exists; do not extend this component.
 
-## Build
+`cm-proxy` replaces it ([`../../protocol/v2.md`](../../protocol/v2.md) §12).
+The current code and this README remain only until the proxy lands; they will be
+removed.
 
-```sh
-cargo build --release --manifest-path Agent/host/Cargo.toml
-```
+## What `cm-host` did (for migration reference)
 
-## Configure
+- Connected to the Hub with a `host`-role credential and registered launch
+  templates.
+- Received Hub-generated `host_cmd` launch/stop/wake commands.
+- Ran a template's `program`/`argv` directly (never through a shell), injected
+  `CM_*` environment values, enforced runtime limits, and reported
+  `host_result`/`host_event`.
+- Did **not** write MCP configuration files; children relied on the template
+  environment and their own MCP config.
 
-Copy [`cm-host.example.toml`](cm-host.example.toml), replace the credential, and
-adjust the templates. The credential must have role `host` (see the Hub's
-`[auth.credentials]`). Keep the file `0600`.
+## What `cm-proxy` is instead
 
-```sh
-cm-host --config cm-host.toml
-```
+- One daemon per machine (Windows service or Linux systemd); a peer of
+  leader/member agents, not an agent.
+- Registers on an independent `/ws/proxy` channel with a random proxy token
+  (`cmp_...`) bound to a machine code. In `shared`, registration is accepted
+  without a token; in `credential`, the token and machine code must match.
+- Holds **no member/leader token**. It never appears in `/api/agents`, lookup,
+  or presence, and is not addressable by `cm_send`.
+- Receives Hub-generated create/wake/stop commands for a leader request.
+- Resolves a requested harness to its configured program path, starts it in a
+  dedicated working directory, writes the child's per-launch MCP configuration
+  (Claude: `--mcp-config`; DSH: `CM_*` environment), and reports events.
+- Reuses the same child session id and secret on wake so the agent keeps its id,
+  address, inbox, and room cursors.
 
-## Launch templates
-
-- `program` + `argv` are executed directly, never through a shell. Each argv
-  element is one argument; placeholders such as `{prompt}` are replaced inside
-  a single element.
-- `params` declares the only accepted parameters (`required`, `max_len`,
-  optional `pattern`). Undeclared placeholders or parameters are rejected; NUL
-  and newline are always rejected.
-- `env_allow` lists the parent environment variables passed to the child. The
-  host also injects `CM_HUB`, `CM_CREDENTIAL`, `CM_MACHINE`, `CM_HARNESS`,
-  `CM_AGENT`, and `CM_ROOMS`.
-- `rooms` (and the launch request's room) are injected through `CM_ROOMS`; both
-  adapters join them at registration.
-- `resume_argv` is used for wake; `{session}` is the session reference reported
-  by the adapter (`CLAUDE_CODE_SESSION_ID` for Claude Code).
-- `max_runtime_ms` and `max_launches` bound resource use.
-
-## Hub API
-
-```text
-GET  /api/hosts
-GET  /api/hosts/{host_id}/launches
-POST /api/hosts/{host_id}/launches            {"template","room?","params?","label?"}
-POST /api/hosts/{host_id}/launches/{id}/stop
-POST /api/agents/{agent_id}/wake
-```
-
-All require an admin credential except wake, which an authorized agent may also
-call. A launch creates the child identity and a per-launch credential on the Hub
-(host auto-issuance); the host injects them into the child environment.
-
-## Security
-
-- Only operator-defined templates run. No request field becomes a shell command
-  or an extra argv element.
-- The host does not act on peer `msg` content.
-- Run the daemon under a dedicated OS user and keep its credential in the config
-  file, not in shell history.
+The proxy executes only operator-configured harness programs, directly, without
+a shell, and never acts on peer message content. See
+[`../../protocol/v2.md`](../../protocol/v2.md) §12 for the normative design.
