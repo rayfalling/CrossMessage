@@ -10,6 +10,7 @@ import { formatEnvelope } from "../src/format.js";
 import {
   apply,
   configFromEnv,
+  configFromObject,
   createRuntime,
   fallbackAgentName,
   PLUGIN_NAME,
@@ -19,6 +20,7 @@ import type {
   AgentStatus,
   AgentSummary,
   DshAgent,
+  DshMessage,
   DshNext,
   DshPluginContext,
   DshSessionHookContext,
@@ -199,6 +201,7 @@ const TEST_CONFIG = {
   harness: "dsh",
   agentName: "tester",
   sendConfirmMs: 50,
+  push: true,
 };
 
 const agent: DshAgent = {
@@ -209,7 +212,14 @@ const agent: DshAgent = {
 
 const hookContext: DshSessionHookContext = { agent };
 
-function setup(logger: Logger = () => {}): {
+function setup(
+  logger: Logger = () => {},
+  options: {
+    headless?: boolean;
+    agentApi?: (sessionId: string, message: DshMessage) => boolean;
+    config?: Partial<typeof TEST_CONFIG>;
+  } = {},
+): {
   hooks: Map<string, RegisteredHook[]>;
   tools: DshToolSpec[];
   getInjectedNames: () => string[];
@@ -218,12 +228,14 @@ function setup(logger: Logger = () => {}): {
   const fake = makePluginContext();
   let client!: FakeClient;
   apply(fake.ctx, {
-    config: TEST_CONFIG,
+    config: { ...TEST_CONFIG, ...options.config },
     clientFactory: (options) => {
       client = new FakeClient(options);
       return client;
     },
     logger,
+    headless: options.headless,
+    agentApi: options.agentApi,
   });
 
   const initializer = fake.getToolInitializer();
@@ -384,6 +396,79 @@ test("apply registers the four DSH hooks and nine tools", () => {
       assert.equal(property.type, "string", `${spec.name}.${key} must project as a string`);
     }
   }
+});
+
+test("pre-step initializes a session that never emitted session-start", async () => {
+  const { hooks, tools, getClient } = setup();
+  const preStep = hookOf(hooks, "agent/pre-step").handler as PreStepHook;
+
+  const decision = await preStep(hookContext, next);
+  assert.equal(decision.kind, "enter");
+
+  const client = getClient();
+  assert.equal(client.address, "testhost/dsh/tester");
+
+  const whoami = await toolNamed(tools, "cm_whoami").execute({}, { agent });
+  assert.match(whoami, /testhost\/dsh\/tester/);
+});
+
+test("push wakes the session once per batch and pre-step clears the wake", async () => {
+  const wakes: DshMessage[] = [];
+  const { hooks, getClient } = setup(() => {}, {
+    agentApi: (_sessionId, message) => {
+      wakes.push(message);
+      return true;
+    },
+  });
+  const sessionStart = hookOf(hooks, "agent/session-start").handler as SessionStartHook;
+  const preStep = hookOf(hooks, "agent/pre-step").handler as PreStepHook;
+  sessionStart(hookContext);
+  const client = getClient();
+
+  client.push(
+    envelope({
+      id: "0192f3a4-1111-7abc-8def-000000000001",
+      body: { text: "push-1" },
+    }),
+  );
+  client.push(
+    envelope({
+      id: "0192f3a4-1111-7abc-8def-000000000002",
+      body: { text: "push-2" },
+    }),
+  );
+  assert.equal(wakes.length, 1);
+  assert.match(wakes[0].content[0]?.text ?? "", /pending/i);
+
+  await preStep(hookContext, next);
+  client.push(
+    envelope({
+      id: "0192f3a4-1111-7abc-8def-000000000003",
+      body: { text: "push-3" },
+    }),
+  );
+  assert.equal(wakes.length, 2);
+});
+
+test("push can be disabled in the profile config", () => {
+  const wakes: DshMessage[] = [];
+  const { hooks, getClient } = setup(() => {}, {
+    agentApi: (_sessionId, message) => {
+      wakes.push(message);
+      return true;
+    },
+    config: { push: false },
+  });
+  const sessionStart = hookOf(hooks, "agent/session-start").handler as SessionStartHook;
+  sessionStart(hookContext);
+
+  getClient().push(
+    envelope({
+      id: "0192f3a4-1111-7abc-8def-000000000004",
+      body: { text: "no-wake" },
+    }),
+  );
+  assert.equal(wakes.length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -567,6 +652,32 @@ test("turn-stopping reports idle and disposed closes and forgets the session", a
   client.push(envelope());
   const afterDispose = await preStep(hookContext, next);
   assert.equal(afterDispose.messages?.length, 1);
+});
+
+test("headless turn-stopping closes the client so the process can exit", async () => {
+  const { hooks, getClient } = setup(() => {}, { headless: true });
+  const sessionStart = hookOf(hooks, "agent/session-start").handler as SessionStartHook;
+  const turnStopping = hookOf(hooks, "agent/turn-stopping").handler as TurnStoppingHook;
+
+  sessionStart(hookContext);
+  const client = getClient();
+  assert.equal(client.closed, false);
+
+  turnStopping(hookContext);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(client.closed, true);
+});
+
+test("interactive turn-stopping keeps the client open", async () => {
+  const { hooks, getClient } = setup();
+  const sessionStart = hookOf(hooks, "agent/session-start").handler as SessionStartHook;
+  const turnStopping = hookOf(hooks, "agent/turn-stopping").handler as TurnStoppingHook;
+
+  sessionStart(hookContext);
+  const client = getClient();
+  turnStopping(hookContext);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(client.closed, false);
 });
 
 // ---------------------------------------------------------------------------
@@ -1153,4 +1264,39 @@ test("configFromEnv reads CM_SEND_CONFIRM_MS with a 1000 ms default", () => {
     configFromEnv({ ...base, CM_SEND_CONFIRM_MS: "not-a-number" })?.sendConfirmMs,
     1000,
   );
+  assert.equal(configFromEnv(base)?.push, true);
+  assert.equal(configFromEnv({ ...base, CM_PUSH: "off" })?.push, false);
+  assert.equal(configFromEnv({ ...base, CM_PUSH: "hook" })?.push, false);
+});
+
+test("configFromObject reads the DSH profile config block", () => {
+  const config = configFromObject({
+    hub: " ws://hub.example:8787 ",
+    token: "profile-token",
+    machine: "my machine",
+    harness: "",
+    agentName: "a/b",
+    sendConfirmMs: 250,
+  });
+  assert.ok(config);
+  assert.equal(config.hub, "ws://hub.example:8787");
+  assert.equal(config.token, "profile-token");
+  assert.equal(config.machine, "my-machine");
+  assert.equal(config.harness, "dsh");
+  assert.equal(config.agentName, "a-b");
+  assert.equal(config.sendConfirmMs, 250);
+  assert.equal(config.push, true);
+
+  const noPush = configFromObject({
+    hub: "ws://hub",
+    token: "token",
+    push: false,
+  });
+  assert.ok(noPush);
+  assert.equal(noPush.push, false);
+
+  assert.equal(configFromObject({ hub: "ws://hub" }), null);
+  assert.equal(configFromObject({ token: "token" }), null);
+  assert.equal(configFromObject(null), null);
+  assert.equal(configFromObject("not-an-object"), null);
 });

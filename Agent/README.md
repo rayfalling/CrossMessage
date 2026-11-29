@@ -2,7 +2,7 @@
 
 Adapters connect a host agent (Claude Code, DeepSeek Harness, or another CLI) to a CrossMessage Hub and expose the bus as tools plus, where the host supports it, push or hook-driven delivery.
 
-Status: both adapters are **implemented**. Two-machine validation ran end-to-end on 2026-11-29 with the Claude Code adapter on Windows and Linux (Hub on Windows, reverse SSH tunnel); the DSH side was not part of that run. See [`examples/two-agents.md`](../examples/two-agents.md) for the walkthrough and the validation record.
+Status: both adapters are **implemented**. Validation ran end-to-end on 2026-11-29: Claude Code on Windows and Linux through a reverse SSH tunnel, then the DSH desktop adapter on Windows against Claude Code on Linux (direct messages both ways and DSH active push). A DSH desktop session must be activated with one normal turn before its Agent starts; until then the plugin is not connected to the Hub, so a peer message cannot be the first contact. See [`examples/two-agents.md`](../examples/two-agents.md) for the walkthrough and the validation record.
 
 | Directory | Host | Implementation | Build | Inbox |
 |-----------|------|----------------|-------|-------|
@@ -61,7 +61,7 @@ Both adapters read the same variables:
 | `CM_AGENT` | Name component of the address. Set explicitly for both adapters: Claude otherwise derives `claude-<sha256(cwd)[:8]>` (MCP and hooks may resolve different cwds, splitting the spool); DSH otherwise uses `dsh-<session prefix>` |
 | `CM_HARNESS` | Harness component; defaults to `claude-code` (Claude) or `dsh` (DSH) |
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
-| `CM_PUSH` | Claude only: delivery mode — `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off` |
+| `CM_PUSH` | Claude: delivery mode — `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off`. DSH: on by default; `off`/`false`/`0`/`no`/`hook` disables waking an idle session. |
 | `CM_SEND_CONFIRM_MS` | How long a send waits for a target-specific hub error before reporting `sent`/unconfirmed (default `1000`; `0` disables) |
 
 The Claude Code adapter pushes through the session's inbox socket
@@ -70,10 +70,13 @@ Claude Code to child processes) when it is available, so an idle session starts
 a new turn as soon as a message arrives. The `UserPromptSubmit` hook is the
 fallback. See [claude/README.md](claude/README.md#push-delivery) for the frame
 contract, version requirements (Claude Code v2.1.224+ on macOS/Linux, v2.1.234+
-on native Windows), and inbound-policy caveats. The DSH plugin continues to
-deliver through its own session hooks.
+on native Windows), and inbound-policy caveats. The DSH plugin buffers incoming
+messages and, with the default `push: true`, wakes an idle session by queueing a
+short wake through the live Agent; the real envelope is injected at the next
+pre-step and acknowledged there. `push: false` (or `CM_PUSH=off`) keeps
+pull-only delivery.
 
-Keep `CM_TOKEN` in the environment or a secret store, never in a committed config file. The token, not the address, is the credential.
+Keep `CM_TOKEN` in the environment or a secret store, never in a committed config file. The token, not the address, is the credential. The DSH adapter's native path is the profile insert's `config` block (DSH stores plugin settings there); `CM_*` environment variables are its CLI/headless fallback. See [dsh/README.md](dsh/README.md).
 
 ## Install and build
 

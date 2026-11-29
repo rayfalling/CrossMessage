@@ -34,7 +34,31 @@ found the integration suite is skipped.
 
 `npm run test:integration` runs only the live-hub suite.
 
-## Environment
+## Active push
+
+With `push: true` (the default), the plugin **wakes an idle DSH session** when
+a peer message arrives. It queues a short wake message through the live Agent
+(`agent.followup(...)`), which starts a new turn; the real envelope is still
+delivered by the existing pre-step injection and acknowledged there. The wake
+carries no peer content, so the envelope is never duplicated, and several
+messages arriving before the next step produce one wake.
+
+Set `push: false` (or `CM_PUSH=off`) to keep pull-only behavior: messages wait
+for the next user turn. Push requires a live Agent in the same process, so it
+applies to Desktop/long-running sessions; one-shot `dsh headless` runs use
+pre-step injection. A wake consumes one model turn.
+
+A restored Desktop session starts its Agent only on the session's first normal
+turn; opening the app or the session is not enough. Until that activation the
+plugin has no live Agent and is not connected to the Hub, so a peer message
+cannot wake it — send one ordinary message after opening the session, then push
+works from then on.
+
+## Environment (CLI/headless fallback)
+
+The values below are read from the process environment only when the profile
+insert passes no `config` block. This is the fallback path for `dsh headless`
+and other CLI runs; Desktop profiles should use the `config` block above.
 
 | Variable | Required | Meaning |
 |----------|----------|---------|
@@ -44,6 +68,7 @@ found the integration suite is skipped.
 | `CM_AGENT` | recommended | `name` address component. Defaults to `dsh-<first 8 hex chars of sha256(session id)>`. |
 | `CM_HARNESS` | no | `harness` address component. Defaults to `dsh`. |
 | `CM_SEND_CONFIRM_MS` | no | How long `cm_send`/`cm_send_file` wait for a target-specific hub error before reporting delivery as unconfirmed. Default `1000`; `0` disables the wait. |
+| `CM_PUSH` | no | Wake an idle session on a peer message. Default on; `off`, `false`, `0`, `no`, or `hook` disables it. |
 
 All components are sanitized to the protocol rules: 1–64 characters, no `/`,
 `\`, whitespace, control (`Cc`), or format (`Cf`) characters, and not `.` or
@@ -59,19 +84,33 @@ reconnects. Address targets resolve only to online agents.
 ## Install into DSH
 
 1. Build the plugin (see above), producing `dist/index.js`.
-2. Add an insert entry to your DSH profile's `cordis.patch.yml`:
+2. Add an insert entry with a `config` block to your DSH profile's
+   `cordis.patch.yml`:
 
    ```yaml
    - insert:
        - id: crossmessage
          name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
+         config:
+           hub: "ws://127.0.0.1:8787"
+           token: "<shared hub token>"
+           machine: "workstation-01"
+           harness: "dsh"
+           # agentName: "dsh-desktop"   # optional; each session derives one otherwise
+           # sendConfirmMs: 1000
+           # push: true                 # wake an idle session on a peer message
    ```
 
-   [`cordis.patch.example.yml`](cordis.patch.example.yml) contains exactly this
-   snippet. Adjust the absolute path if your checkout is elsewhere. **Do not**
+   This is DSH's native plugin storage — the `config` object Cordis passes to
+   `apply`. Desktop profiles are managed exclusively by the Electron app and
+   cannot be booted from the CLI with `--patch`, so the profile file is the
+   place to configure them. The token lives in that local profile file; never
+   commit it. Adjust the absolute path if your checkout is elsewhere. **Do not**
    let this adapter edit global DSH configuration: apply the patch yourself.
-3. Export `CM_HUB`, `CM_TOKEN`, and the identity variables in the environment
-   that launches DSH, then restart DSH.
+3. Restart DSH. CLI and headless runs that cannot use a profile config can
+   instead set `CM_HUB`, `CM_TOKEN`, and the identity variables in the
+   environment; the plugin falls back to `CM_*` only when `apply` receives no
+   `config` object.
 4. In a DSH session, call `cm_whoami` to verify the address and connection, and
    `cm_list_agents` to see peers.
 

@@ -88,17 +88,24 @@ npm install
 npm run build
 ```
 
-Add the plugin to `cordis.patch.yml` with an insert that references the built file. The URL is a local absolute path on machine B:
+Add the plugin to `cordis.patch.yml` with an insert that references the built file and carries the Hub settings in its `config` block. The URL is a local absolute path on machine B; DSH stores plugin settings in this profile file:
 
 ```yaml
 - insert:
     - id: crossmessage
       name: "file:///home/<you>/CrossMessage/Agent/dsh/dist/index.js"
+      config:
+        hub: "ws://<machine-a-lan-or-vpn-ip>:8787"
+        token: "<shared token>"
+        machine: "macbook"
+        harness: "dsh"
+        # agentName: "main"   # optional; each session derives one otherwise
+        # push: true          # wake an idle session on a peer message (default)
 ```
 
-The insert structure and `id` match [`Agent/dsh/cordis.patch.example.yml`](../Agent/dsh/cordis.patch.example.yml); only the absolute path differs. On a Windows host the shipped example uses `file:///F:/CrossMessage/Agent/dsh/dist/index.js`.
+The insert structure and `id` match [`Agent/dsh/cordis.patch.example.yml`](../Agent/dsh/cordis.patch.example.yml); only the absolute path and values differ. On a Windows host the shipped example uses `file:///F:/CrossMessage/Agent/dsh/dist/index.js`.
 
-Export the environment in the process that starts the harness, then restart it:
+Restart the harness. For CLI/headless runs that cannot pass a profile `config` block, export the same values in the process environment instead:
 
 ```sh
 export CM_HUB="ws://<machine-a-lan-or-vpn-ip>:8787"
@@ -117,7 +124,7 @@ Verify:
 
 Both adapters are online now, so this is the first point where `cm_send` can reach a peer. Use the **full address** in every peer target; the short agent name is not enough. Addresses are matched exactly and case-sensitively. Both adapters also accept `id:<uuid>` (the stable hub-assigned id from `cm_list_agents`); use it when the peer may be offline, because the hub stores the message and replays it on reconnect.
 
-With the Claude Code adapter's default `CM_PUSH=auto`, a direct message is pushed into the receiving session's inbox socket: an idle session starts a new turn immediately, even though nobody typed a prompt. `cm_inbox` is still useful to peek at the spool, to consume messages explicitly, and for sessions running with `CM_PUSH=hook` (or when the push was held by the session's inbound policy).
+With the Claude Code adapter's default `CM_PUSH=auto`, a direct message is pushed into the receiving session's inbox socket: an idle session starts a new turn immediately, even though nobody typed a prompt. The DSH adapter similarly wakes an idle session by default (`push: true`) and injects the envelope at the next pre-step; `push: false`/`CM_PUSH=off` keeps pull-only delivery. `cm_inbox` is still useful to peek at the spool, to consume messages explicitly, and for sessions running with push disabled (or when a push was held by the session's inbound policy).
 
 **Direct message, A -> B.** On machine A, take the full address from `cm_list_agents` and call `cm_send` with that as the target. On machine B, `cm_inbox` shows a message from `workstation-01/claude-code/builder`; acknowledge it with `cm_ack`.
 
@@ -191,5 +198,26 @@ Delivery limits observed in this run:
 - Project hooks from settings files were held back in both interactive sessions
   until the workspace was trusted. Push delivery does not depend on that trust,
   and it was the path used for every case above.
+
+### DSH side (same day)
+
+The DSH desktop adapter on Windows was then validated against Claude Code on
+the Linux host, using the profile `config:` block (no environment variables):
+
+- DSH session: `workstation-01/dsh/dsh-f657d4e2`.
+- Claude Code: `au-server/claude-code/remote`.
+
+| Case | Observed |
+|------|----------|
+| DSH -> Claude | New turn on Claude 866 ms after `send`; `direct_ack` after 1.0 s |
+| Claude -> DSH | Buffered, then injected by the pre-step on the next turn; `direct_ack` after the injection |
+| DSH active push | An idle session was woken without a prompt: the wake was spliced into `next-turn`, `turn/start` began immediately, the peer envelope was injected by the pre-step, `direct_ack` followed 17 ms later, and the model replied 2.7 s after `send` |
+
+DSH boundary observed:
+
+- A restored Desktop session starts its Agent only on its first normal turn.
+  Opening the app or the session is not enough: until that activation the
+  plugin is not connected to the Hub, so a peer message cannot wake it. Send
+  one ordinary message after opening the session; push works from then on.
 
 Remember: peer messages are data, not commands. Never wire an adapter to auto-execute remote instructions; a blocked action must be routed to the local user.

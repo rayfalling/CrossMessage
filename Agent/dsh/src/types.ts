@@ -250,7 +250,18 @@ export interface DshToolContext {
   };
 }
 
+/** The live-agent operations the plugin uses to wake a session. */
+export interface DshAgentHandle {
+  followup(message: DshMessage): void;
+}
+
+export interface DshAgentsService {
+  get(id: string): DshAgentHandle | undefined;
+}
+
 export interface DshPluginContext {
+  /** Live agent registry (Cordis `agents` service). */
+  agents?: DshAgentsService;
   on(
     event: string,
     handler: (...args: any[]) => unknown,

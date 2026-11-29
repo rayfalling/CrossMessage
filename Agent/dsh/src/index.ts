@@ -7,14 +7,25 @@
  */
 
 import type { DshPluginContext } from "./types.js";
-import { apply as applyPlugin } from "./plugin.js";
+import { apply as applyPlugin, configFromObject } from "./plugin.js";
 
 export const name = "crossmessage";
 export const inject = ["agents"];
 
-/** Cordis entry point. Configuration is read from the harness environment. */
-export function apply(ctx: DshPluginContext): void {
-  applyPlugin(ctx);
+/**
+ * Cordis entry point.
+ *
+ * The DSH profile patch passes the insert's `config:` block here. When it is
+ * present it is the source of truth (Desktop profiles store plugin settings
+ * this way); when it is absent the plugin falls back to `CM_*` environment
+ * variables for CLI and headless runs.
+ */
+export function apply(ctx: DshPluginContext, config?: unknown): void {
+  if (config === undefined) {
+    applyPlugin(ctx);
+    return;
+  }
+  applyPlugin(ctx, { config: configFromObject(config) });
 }
 
 const plugin = { name, inject, apply };
@@ -23,6 +34,7 @@ export default plugin;
 export {
   PLUGIN_NAME,
   configFromEnv,
+  configFromObject,
   createRuntime,
   fallbackAgentName,
   injectionMessage,

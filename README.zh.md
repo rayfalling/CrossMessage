@@ -85,7 +85,7 @@ curl http://<hub-host>:<port>/health
 | `CM_AGENT` | 地址中的 name 段。两个 adapter 都建议显式设置：Claude 未设置时按 `claude-<sha256(cwd)[:8]>` 派生；DSH 未设置时使用 `dsh-<session prefix>` |
 | `CM_HARNESS` | 地址中的 harness 段；Claude 默认 `claude-code`，DSH 默认 `dsh` |
 | `CM_SPOOL_DIR` | 仅 Claude：可选的 spool 目录，默认 `~/.crossmessage/spool/<machine>/<harness>/<agent>`。MCP server 与 hooks 必须使用同一值（或同一 `CM_AGENT`）；相对路径按各自进程的 cwd 解释 |
-| `CM_PUSH` | 仅 Claude：`auto`（默认，有会话 inbox socket 时主动推送，否则走 hook）、`socket`、`hook` 或 `off` |
+| `CM_PUSH` | Claude：`auto`（默认，有会话 inbox socket 时主动推送，否则走 hook）、`socket`、`hook` 或 `off`。DSH：默认开启；`off`/`false`/`0`/`no`/`hook` 关闭空闲会话唤醒。 |
 | `CM_SEND_CONFIRM_MS` | 两个 adapter 通用：发送后等待目标相关 Hub 错误的时间，超时后才报告 `sent`/未确认（默认 1000 ms；`0` 关闭等待） |
 
 代理地址为 `machine/harness/name`。对端目标使用完整地址；两个 adapter 都接受稳定的 `id:<uuid>` 目标，对端离线时同样可用。见 [Agent/README.md](Agent/README.md)。
@@ -131,15 +131,20 @@ npm install
 npm run build
 ```
 
-在 `cordis.patch.yml` 中以 insert 方式加载，指向构建产物。该 URL 属于运行 harness 的那台机器的本地路径，请按实际克隆位置调整：
+在 `cordis.patch.yml` 中以 insert 方式加载，指向构建产物。该 URL 属于运行 harness 的那台机器的本地路径，请按实际克隆位置调整。DSH 把插件设置存在 profile 的 `config` 块里（Desktop profile 不能通过 CLI 的 `--patch` 启动）：
 
 ```yaml
 - insert:
     - id: crossmessage
       name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
+      config:
+        hub: "ws://<hub-host>:<port>"
+        token: "<shared token>"
+        machine: "<machine>"
+        harness: "dsh"
 ```
 
-见 [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml)——内容与本片段完全一致——随后重启 harness。该 plugin 读取同一组 `CM_*` 环境变量；`CM_HARNESS` 默认为 `dsh`。完整说明见 [Agent/dsh/README.md](Agent/dsh/README.md)。
+见 [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml)——内容为此结构——随后重启 harness。token 留在该本地 profile 文件中，不要提交。默认 `push: true` 下，收到消息会唤醒空闲的 DSH 会话（先通过 live Agent 排入一条短唤醒，再由 pre-step 注入真实消息并 ack）；`CM_PUSH=off` 保持纯拉取。恢复出来的 Desktop 会话要经过一次正常回合才会启动 Agent，因此打开会话后需先激活一次，之后才能收到推送。无法传 `config` 的 CLI/headless 运行仍可用 `CM_*` 环境变量回退；`CM_HARNESS` 默认为 `dsh`。完整说明见 [Agent/dsh/README.md](Agent/dsh/README.md)。
 
 ### 端到端演练
 
@@ -168,7 +173,7 @@ npm run build
 - [x] Claude Code 主动推送（session inbox socket，`CM_PUSH`）—— 已实现
 - [x] DeepSeek Harness adapter（TypeScript Cordis plugin）—— 已实现
 - [x] 双机验证（Windows <-> Linux，两端均为 Claude Code，SSH 反向隧道）—— 2026-11-29 完成
-- [ ] DSH 侧双机验证 —— 待完成（2026-11-29 的这一轮只覆盖 Claude Code）
+- [x] DSH 侧验证（Windows DSH Desktop <-> Linux Claude Code，含主动推送）—— 2026-11-29 完成
 
 ## 安全
 

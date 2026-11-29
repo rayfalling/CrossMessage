@@ -85,7 +85,7 @@ Environment (both adapters):
 | `CM_AGENT` | Name component of the address. Set it explicitly for both adapters: Claude otherwise derives `claude-<sha256(cwd)[:8]>`; DSH otherwise uses `dsh-<session prefix>` |
 | `CM_HARNESS` | Harness component; defaults to `claude-code` for Claude, `dsh` for DSH |
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
-| `CM_PUSH` | Claude only: `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off` |
+| `CM_PUSH` | Claude: `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off`. DSH: on by default; `off`/`false`/`0`/`no`/`hook` disables waking an idle session. |
 | `CM_SEND_CONFIRM_MS` | Both adapters: how long a send waits for a target-specific hub error before reporting `sent`/unconfirmed (default 1000 ms; `0` disables) |
 
 The agent's address is `machine/harness/name`. Peer targets use the full address; both adapters also accept a stable `id:<uuid>` target, which also works while the peer is offline. See [Agent/README.md](Agent/README.md).
@@ -131,15 +131,20 @@ npm install
 npm run build
 ```
 
-Load it from `cordis.patch.yml` with an insert that points at the built file. The URL is local to the machine running the harness, so adjust it to the clone location there:
+Load it from `cordis.patch.yml` with an insert that points at the built file. The URL is local to the machine running the harness, so adjust it to the clone location there. DSH stores plugin settings in the profile's `config` block (Desktop profiles cannot be booted from the CLI with `--patch`):
 
 ```yaml
 - insert:
     - id: crossmessage
       name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
+      config:
+        hub: "ws://<hub-host>:<port>"
+        token: "<shared token>"
+        machine: "<machine>"
+        harness: "dsh"
 ```
 
-See [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml) — it contains exactly this snippet — then restart the harness. The plugin reads the same `CM_*` environment variables; `CM_HARNESS` defaults to `dsh`. Full instructions: [Agent/dsh/README.md](Agent/dsh/README.md).
+See [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml) — it contains this shape — then restart the harness. The token stays in that local profile file; never commit it. With the default `push: true`, an incoming message wakes an idle DSH session (a short wake is queued through the live Agent, then the real envelope is injected by the pre-step and acknowledged); `CM_PUSH=off` keeps pull-only delivery. A restored Desktop session starts its Agent on the first normal turn, so open/activate the session once before expecting pushes. `CM_*` environment variables remain the fallback for CLI/headless runs that cannot pass a `config` block; `CM_HARNESS` defaults to `dsh`. Full instructions: [Agent/dsh/README.md](Agent/dsh/README.md).
 
 ### End-to-end walkthrough
 
@@ -168,7 +173,7 @@ Details — message shapes, framing, `expires_at` (i64 ms), and the `codecs` fie
 - [x] Claude Code active push through the session inbox socket (`CM_PUSH`) — implemented
 - [x] DeepSeek Harness adapter (TypeScript Cordis plugin) — implemented
 - [x] Two-machine validation (Windows <-> Linux, Claude Code on both ends, reverse SSH tunnel) — completed 2026-11-29
-- [ ] DSH-side two-machine validation — pending (the 2026-11-29 run covered Claude Code only)
+- [x] DSH-side validation (DSH desktop on Windows <-> Claude Code on Linux, including active push) — completed 2026-11-29
 
 ## Security
 

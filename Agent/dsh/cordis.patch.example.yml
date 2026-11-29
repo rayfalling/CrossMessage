@@ -1,3 +1,11 @@
 - insert:
     - id: crossmessage
       name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
+      config:
+        hub: "ws://127.0.0.1:8787"
+        token: "<shared hub token>"
+        machine: "workstation-01"
+        harness: "dsh"
+        # agentName: "dsh-desktop"   # optional; each session derives one otherwise
+        # sendConfirmMs: 1000
+        # push: true                 # wake an idle session on a peer message
