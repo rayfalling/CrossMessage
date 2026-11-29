@@ -1,12 +1,12 @@
 # Agent adapters
 
-Adapters connect a host agent (Claude Code, DeepSeek Harness, or another CLI) to a CrossMessage Hub and expose the bus as tools plus, where the host supports it, hook-driven delivery.
+Adapters connect a host agent (Claude Code, DeepSeek Harness, or another CLI) to a CrossMessage Hub and expose the bus as tools plus, where the host supports it, push or hook-driven delivery.
 
 Status: both adapters are **implemented** in this phase; two-machine validation is still pending. See [`examples/two-agents.md`](../examples/two-agents.md) for the validation walkthrough.
 
 | Directory | Host | Implementation | Build | Inbox |
 |-----------|------|----------------|-------|-------|
-| [`claude/`](claude/) | Claude Code | Python 3.11+ package `crossmessage-claude` (uv); MCP server `crossmessage-mcp` + `crossmessage-hook` hooks | `uv sync` | File-based spool (`CM_SPOOL_DIR`) |
+| [`claude/`](claude/) | Claude Code | Python 3.11+ package `crossmessage-claude` (uv); MCP server `crossmessage-mcp` + `crossmessage-hook` hooks | `uv sync` | File-based spool (`CM_SPOOL_DIR`); inbox-socket push by default |
 | [`dsh/`](dsh/) | DeepSeek Harness | TypeScript Cordis plugin `crossmessage-dsh-plugin`, Node >=22, no runtime dependencies | `npm install && npm run build` | In-memory |
 
 Each directory has its own README: [claude/README.md](claude/README.md), [dsh/README.md](dsh/README.md). Those files are authoritative for tool parameters and host-specific config fields; this page covers what the adapters share.
@@ -59,6 +59,16 @@ Both adapters read the same variables:
 | `CM_AGENT` | Name component of the address. Set explicitly for both adapters: Claude otherwise derives `claude-<sha256(cwd)[:8]>` (MCP and hooks may resolve different cwds, splitting the spool); DSH otherwise uses `dsh-<session prefix>` |
 | `CM_HARNESS` | Harness component; defaults to `claude-code` (Claude) or `dsh` (DSH) |
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
+| `CM_PUSH` | Claude only: delivery mode — `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off` |
+
+The Claude Code adapter pushes through the session's inbox socket
+(`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`, exported by
+Claude Code to child processes) when it is available, so an idle session starts
+a new turn as soon as a message arrives. The `UserPromptSubmit` hook is the
+fallback. See [claude/README.md](claude/README.md#push-delivery) for the frame
+contract, version requirements (Claude Code v2.1.224+ on macOS/Linux, v2.1.234+
+on native Windows), and inbound-policy caveats. The DSH plugin continues to
+deliver through its own session hooks.
 
 Keep `CM_TOKEN` in the environment or a secret store, never in a committed config file. The token, not the address, is the credential.
 

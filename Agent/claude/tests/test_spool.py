@@ -156,8 +156,31 @@ def test_spool_dirs_created(tmp_path: Path) -> None:
     root = tmp_path / "a" / "b"
     spool = Spool(root)
     assert (root / "pending").is_dir()
+    assert (root / "pushed").is_dir()
     assert (root / "consumed").is_dir()
     assert os.access(spool.pending_dir, os.W_OK)
+
+
+def test_pushed_marker_round_trip_and_consume_cleanup(tmp_path: Path) -> None:
+    spool = Spool(tmp_path / "spool")
+    envelope = _envelope()
+    spool.write_pending(envelope)
+
+    assert spool.is_pushed(envelope["id"]) is False
+    spool.mark_pushed(envelope["id"])
+    assert spool.is_pushed(envelope["id"]) is True
+    assert spool.is_pending(envelope["id"]) is True
+
+    spool.unmark_pushed(envelope["id"])
+    assert spool.is_pushed(envelope["id"]) is False
+
+    spool.mark_pushed(envelope["id"])
+    spool.consume([envelope["id"]])
+    assert spool.is_pushed(envelope["id"]) is False
+    assert spool.is_consumed(envelope["id"]) is True
+
+    # Unmarking a missing marker is harmless.
+    spool.unmark_pushed(envelope["id"])
 
 
 def test_pending_payload_id_must_match_filename(tmp_path: Path) -> None:

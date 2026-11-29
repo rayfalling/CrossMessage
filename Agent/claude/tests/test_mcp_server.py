@@ -232,3 +232,75 @@ def test_debug_logging_redacts_token(monkeypatch, capsys) -> None:
     assert token not in captured
     assert "<redacted>" in captured
     assert logging.getLogger("websockets").level >= logging.INFO
+
+
+class FakeInbox:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.calls: list[str] = []
+
+    def send(self, content: str) -> None:
+        if self.fail:
+            raise RuntimeError("simulated socket failure")
+        self.calls.append(content)
+
+
+async def test_record_message_pushes_and_consumes(tmp_path: Path) -> None:
+    spool = Spool(tmp_path / "spool")
+    runtime = _runtime(spool)
+    inbox = FakeInbox()
+    runtime.inbox = inbox
+    envelope = _envelope("push-me")
+
+    runtime.record_message(envelope)
+    for _ in range(200):
+        if spool.consumed_ids():
+            break
+        await asyncio.sleep(0.01)
+
+    assert inbox.calls and "push-me" in inbox.calls[0]
+    assert inbox.calls[0].startswith(UNTRUSTED_MESSAGE_PREFIX)
+    assert spool.consumed_ids() == [envelope["id"]]
+    assert spool.is_pending(envelope["id"]) is False
+    assert spool.is_pushed(envelope["id"]) is False
+
+
+async def test_failed_push_leaves_message_pending_for_the_hook(tmp_path: Path) -> None:
+    spool = Spool(tmp_path / "spool")
+    runtime = _runtime(spool)
+    runtime.inbox = FakeInbox(fail=True)
+    envelope = _envelope("fallback-me")
+
+    runtime.record_message(envelope)
+    while runtime.push_tasks:
+        await asyncio.sleep(0.01)
+
+    assert spool.is_pending(envelope["id"]) is True
+    assert spool.is_consumed(envelope["id"]) is False
+    assert spool.is_pushed(envelope["id"]) is False
+
+
+async def test_record_message_does_not_push_an_already_consumed_replay(
+    tmp_path: Path,
+) -> None:
+    spool = Spool(tmp_path / "spool")
+    runtime = _runtime(spool)
+    inbox = FakeInbox()
+    runtime.inbox = inbox
+    envelope = _envelope("already-seen")
+    spool.write_pending(envelope)
+    spool.consume([envelope["id"]])
+
+    runtime.record_message(envelope)
+    while runtime.push_tasks:
+        await asyncio.sleep(0.01)
+
+    assert inbox.calls == []
+    assert spool.consumed_ids() == [envelope["id"]]
+
+
+def test_runtime_describe_reports_push_mode(tmp_path: Path) -> None:
+    runtime = _runtime(Spool(tmp_path / "spool"))
+    runtime.push_mode = "hook"
+    info = runtime.describe()
+    assert info["push"] == {"mode": "hook", "socket": False}

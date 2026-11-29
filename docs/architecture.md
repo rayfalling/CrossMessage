@@ -32,9 +32,9 @@ Protocol v1 is frozen. It defines the handshake, framing, and message types on b
 
 ### Adapters
 
-Adapters are the per-CLI glue between an agent and the Hub. They are the **next phase** and are not implemented yet:
+Adapters are the per-CLI glue between an agent and the Hub. Both adapters are implemented:
 
-- **Claude Code** — a Python MCP server plus `UserPromptSubmit` / `Stop` hooks.
+- **Claude Code** — a Python MCP server, `UserPromptSubmit` / `Stop` hooks, and active push through the session's inbox socket by default (`CM_PUSH=auto`); the hook is the fallback when the socket is unavailable.
 - **DeepSeek Harness** — a TypeScript Cordis plugin.
 
 An adapter connects outbound to the Hub, exposes messaging to its host agent, and owns all local permission decisions. The Hub never asks an adapter to perform an action; it only delivers messages.

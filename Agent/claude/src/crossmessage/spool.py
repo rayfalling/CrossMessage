@@ -3,17 +3,20 @@
 Layout::
 
     <spool>/pending/<msg-id>.json    full envelope, written atomically
+    <spool>/pushed/<msg-id>          marker: an inbox-socket push is in flight
     <spool>/consumed/<msg-id>.json   full envelope copy: "processed by the model"
     <spool>/status                   requested presence ("idle"/"busy")
 
 Older adapters wrote ``consumed/<msg-id>`` as an empty marker.  Those are still
 recognized (as "no metadata") and migrated on the next consume.
 
-The MCP server writes incoming envelopes to ``pending/`` and does not ack
-them.  A ``UserPromptSubmit`` hook reads and prints pending messages, then moves
-them to ``consumed/``.  The MCP server's poller turns ``consumed/`` markers into
-``ack`` frames.  Both processes must use the same ``CM_SPOOL_DIR`` (or the same
-identity plus default location).
+The MCP server writes incoming envelopes to ``pending/``.  When the session's
+inbox socket is available it marks the message in ``pushed/`` and posts it
+directly (active push); the hook skips marked messages so a prompt cannot show
+the same envelope twice.  Without a push, a ``UserPromptSubmit`` hook reads and
+prints pending messages, then moves them to ``consumed/``.  The MCP server's
+poller turns ``consumed/`` markers into ``ack`` frames.  Both processes must use
+the same ``CM_SPOOL_DIR`` (or the same identity plus default location).
 """
 
 from __future__ import annotations
@@ -77,15 +80,20 @@ class Spool:
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root).expanduser()
         self.pending_dir = self.root / "pending"
+        self.pushed_dir = self.root / "pushed"
         self.consumed_dir = self.root / "consumed"
         self.status_path = self.root / "status"
         self.pending_dir.mkdir(parents=True, exist_ok=True)
+        self.pushed_dir.mkdir(parents=True, exist_ok=True)
         self.consumed_dir.mkdir(parents=True, exist_ok=True)
 
     # -- paths ---------------------------------------------------------
 
     def pending_path(self, message_id: str) -> Path:
         return self.pending_dir / f"{validate_message_id(message_id)}.json"
+
+    def pushed_path(self, message_id: str) -> Path:
+        return self.pushed_dir / validate_message_id(message_id)
 
     def consumed_path(self, message_id: str) -> Path:
         return self.consumed_dir / f"{validate_message_id(message_id)}.json"
@@ -101,6 +109,25 @@ class Spool:
             self.consumed_path(message_id).is_file()
             or self._legacy_consumed_path(message_id).is_file()
         )
+
+    def is_pushed(self, message_id: str) -> bool:
+        """True while an inbox-socket push owns this message.
+
+        The hook must skip these ids: the MCP server is delivering them
+        actively, and a prompt arriving during that window would otherwise
+        inject a duplicate.
+        """
+
+        return self.pushed_path(message_id).is_file()
+
+    def mark_pushed(self, message_id: str) -> None:
+        atomic_write_bytes(self.pushed_path(message_id), b"")
+
+    def unmark_pushed(self, message_id: str) -> None:
+        try:
+            self.pushed_path(message_id).unlink()
+        except FileNotFoundError:
+            pass
 
     # -- pending -------------------------------------------------------
 
@@ -215,6 +242,7 @@ class Spool:
                 )
                 continue
             moved.append(message_id)
+            self.unmark_pushed(message_id)
         return moved
 
     # -- consumed ------------------------------------------------------

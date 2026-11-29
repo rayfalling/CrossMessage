@@ -85,6 +85,7 @@ Environment (both adapters):
 | `CM_AGENT` | Name component of the address. Set it explicitly for both adapters: Claude otherwise derives `claude-<sha256(cwd)[:8]>`; DSH otherwise uses `dsh-<session prefix>` |
 | `CM_HARNESS` | Harness component; defaults to `claude-code` for Claude, `dsh` for DSH |
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
+| `CM_PUSH` | Claude only: `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off` |
 
 The agent's address is `machine/harness/name`. Peer targets must use the full address — see [Agent/README.md](Agent/README.md).
 
@@ -115,6 +116,8 @@ The MCP entry carries the Hub settings in its `env` block; keep the token out of
 
 The hooks are configured for the `UserPromptSubmit` and `Stop` events and call the `crossmessage-hook` subcommands above. The hook process needs the same `CM_*` environment as the MCP server — in particular the same `CM_SPOOL_DIR`, which is how messages are handed to the session. Full instructions: [Agent/claude/README.md](Agent/claude/README.md).
 
+The MCP server also **pushes** incoming messages into the running Claude Code session through its per-session inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`, exported by Claude Code to child processes). With the default `CM_PUSH=auto`, an idle session starts a new turn as soon as a message arrives and no prompt is needed; the `UserPromptSubmit` hook remains the fallback when the socket is unavailable. See [Push delivery](Agent/claude/README.md#push-delivery) for the contract, version requirements, and inbound-policy caveats.
+
 ### DeepSeek Harness adapter (`Agent/dsh/`)
 
 TypeScript Cordis plugin, package `crossmessage-dsh-plugin`, Node >=22, no runtime dependencies.
@@ -137,7 +140,7 @@ See [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml) �
 
 ### End-to-end walkthrough
 
-[`examples/two-agents.md`](examples/two-agents.md) walks through a Windows <-> macOS/Linux setup: Hub, one adapter on each machine, direct messages in both directions, a room, and a file transfer with hash verification.
+[`examples/two-agents.md`](examples/two-agents.md) walks through a Windows <-> macOS/Linux setup: Hub, one adapter on each machine, direct messages in both directions, a room, and a file transfer with hash verification. On the Claude Code side, messages arrive through the inbox-socket push, so a direct message can start a turn without a prompt; `cm_inbox` remains available for peeking and for sessions running with the hook fallback.
 
 ## Protocol summary
 
@@ -159,6 +162,7 @@ Details — message shapes, framing, `expires_at` (i64 ms), and the `codecs` fie
 - [x] Protocol v1 — stable (frozen for this phase)
 - [x] Hub implementation — implemented
 - [x] Claude Code adapter (Python MCP server + `UserPromptSubmit`/`Stop` hooks) — implemented
+- [x] Claude Code active push through the session inbox socket (`CM_PUSH`) — implemented
 - [x] DeepSeek Harness adapter (TypeScript Cordis plugin) — implemented
 - [ ] Two-machine validation (Windows <-> macOS/Linux) — pending
 

@@ -4,6 +4,10 @@
 ``additionalContext``, and marks the shown messages consumed.  ``Stop`` writes
 ``idle`` to the spool status file.  Both hooks always exit 0 and never write
 diagnostics to stdout: a broken hub must not break the user's prompt.
+
+Messages marked in the spool's ``pushed/`` directory are being delivered
+actively through the session's inbox socket; the hook skips them so a prompt
+that lands mid-push cannot show the same envelope twice.
 """
 
 from __future__ import annotations
@@ -105,7 +109,11 @@ def _spool_from_input(data: Mapping[str, Any]) -> Spool:
 
 def _handle_prompt(data: Mapping[str, Any]) -> None:
     spool = _spool_from_input(data)
-    entries = spool.read_pending(limit=MAX_HOOK_MESSAGES)
+    entries = [
+        (message_id, envelope)
+        for message_id, envelope in spool.read_pending()
+        if not spool.is_pushed(message_id)
+    ][:MAX_HOOK_MESSAGES]
     context, consumed = build_context(entries)
     if not context or not consumed:
         return

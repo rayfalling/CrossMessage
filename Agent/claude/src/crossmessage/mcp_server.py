@@ -25,6 +25,8 @@ from typing import Any, Mapping
 from mcp.server.mcpserver import MCPServer
 
 from .client import HubClient
+from .hooks import build_context
+from .inbox_socket import InboxSocket
 from .protocol import (
     CrossMessageError,
     Identity,
@@ -43,6 +45,9 @@ logger = logging.getLogger("crossmessage.mcp")
 
 _TOKEN_FIELD = re.compile(r'("token"\s*:\s*")[^"]*(")', re.IGNORECASE)
 _BEARER = re.compile(r"(Bearer\s+)[A-Za-z0-9._~+/=-]+", re.IGNORECASE)
+
+PUSH_MODES = frozenset({"auto", "socket", "hook", "off"})
+PUSH_TIMEOUT = 5.0
 
 
 class RedactSecretsFilter(logging.Filter):
@@ -152,13 +157,16 @@ class Runtime:
     hub: str = ""
     spool: Spool | None = None
     client: HubClient | None = None
+    inbox: InboxSocket | None = None
+    push_mode: str = "auto"
     config_error: str | None = None
     spool_error: str | None = None
     poller: asyncio.Task[None] | None = None
     known: "OrderedDict[str, dict[str, Any]]" = field(default_factory=OrderedDict)
+    push_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
     def record_message(self, msg: Mapping[str, Any]) -> None:
-        """Spool an incoming envelope and remember its routing metadata."""
+        """Spool an incoming envelope, then push it when possible."""
 
         try:
             message_id = validate_message_id(msg.get("id"))
@@ -168,11 +176,72 @@ class Runtime:
         self.known.move_to_end(message_id)
         while len(self.known) > 2000:
             self.known.popitem(last=False)
+        written = False
         if self.spool is not None:
             try:
-                self.spool.write_pending(msg)
+                written = self.spool.write_pending(msg)
             except Exception:  # noqa: BLE001 - never drop the socket over spool I/O
                 logger.exception("failed to spool incoming message %s", message_id)
+        if written:
+            self._schedule_push(message_id, msg)
+
+    def _schedule_push(self, message_id: str, envelope: Mapping[str, Any]) -> None:
+        if self.inbox is None or self.spool is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:  # pragma: no cover - callbacks run on the loop
+            return
+        task = loop.create_task(
+            self._push_message(message_id, envelope),
+            name=f"crossmessage-push-{message_id}",
+        )
+        self.push_tasks.add(task)
+        task.add_done_callback(self.push_tasks.discard)
+
+    async def _push_message(
+        self, message_id: str, envelope: Mapping[str, Any]
+    ) -> None:
+        """Deliver one envelope through the session's inbox socket.
+
+        The spool stays authoritative: a failed push leaves the message pending
+        so the ``UserPromptSubmit`` hook can still inject it.  The ``pushed``
+        marker tells that hook to skip the id while delivery is in flight.
+        """
+
+        spool = self.spool
+        inbox = self.inbox
+        if spool is None or inbox is None:
+            return
+        marked = False
+        try:
+            spool.mark_pushed(message_id)
+            marked = True
+            if not spool.is_pending(message_id):
+                # A prompt hook consumed it between spooling and this task.
+                return
+            content, _ = build_context([(message_id, envelope)], max_messages=1)
+            if not content:
+                return
+            await asyncio.wait_for(
+                asyncio.to_thread(inbox.send, content), timeout=PUSH_TIMEOUT
+            )
+            if spool.is_pending(message_id):
+                spool.consume([message_id])
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - fall back to the hook
+            logger.warning(
+                "inbox-socket push failed for %s; leaving it pending",
+                message_id,
+                exc_info=True,
+            )
+        finally:
+            if marked:
+                try:
+                    spool.unmark_pushed(message_id)
+                except OSError:
+                    logger.debug("cannot clear pushed marker for %s", message_id)
 
     def describe(self) -> dict[str, Any]:
         info: dict[str, Any] = {
@@ -180,6 +249,10 @@ class Runtime:
             "protocol": PROTOCOL_VERSION,
             "spool_dir": str(self.spool.root) if self.spool is not None else None,
             "configured": self.config_error is None,
+            "push": {
+                "mode": self.push_mode,
+                "socket": self.inbox is not None,
+            },
         }
         if self.config_error:
             info["config_error"] = self.config_error
@@ -207,6 +280,18 @@ _runtime: Runtime | None = None
 def _build_runtime() -> Runtime:
     env = os.environ
     runtime = Runtime(hub=hub_from_env(env))
+    mode = str(env.get("CM_PUSH", "auto") or "auto").strip().lower()
+    if mode not in PUSH_MODES:
+        logger.warning("unknown CM_PUSH=%r; using auto", mode)
+        mode = "auto"
+    runtime.push_mode = mode
+    if mode in {"auto", "socket"}:
+        runtime.inbox = InboxSocket.from_env(env)
+        if runtime.inbox is None and mode == "socket":
+            logger.warning(
+                "CM_PUSH=socket but CLAUDE_CODE_MESSAGING_SOCKET/TOKEN are "
+                "unset; messages stay pending for the hook"
+            )
     try:
         identity = identity_from_env(env)
     except CrossMessageError as exc:

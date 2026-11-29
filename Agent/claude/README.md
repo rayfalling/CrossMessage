@@ -10,10 +10,12 @@
 - **CLI** (`crossmessage`) — a small operator tool for testing and debugging.
 
 The MCP server keeps one WebSocket control connection to the hub. Incoming
-messages are written to a local spool and are **not** acked there. A
-`UserPromptSubmit` hook prints spooled messages as `additionalContext` and marks
-them consumed; a background poller in the MCP server turns consumed markers into
-hub `ack` frames. Both processes must share the same spool directory.
+messages are written to a local spool and are **not** acked there. When the
+session's inbox socket is available it pushes each message into the running
+session (see [Push delivery](#push-delivery)); otherwise a `UserPromptSubmit`
+hook prints spooled messages as `additionalContext` and marks them consumed. A
+background poller in the MCP server turns consumed markers into hub `ack`
+frames. Both processes must share the same spool directory.
 
 ## Requirements
 
@@ -54,6 +56,7 @@ token is never written to logs or printed.
 | `CM_HARNESS` | `claude-code` | Address component. |
 | `CM_AGENT` | `claude-<sha256(cwd)[:8]>` | Address component. **Set this explicitly.** |
 | `CM_SPOOL_DIR` | `~/.crossmessage/spool/<machine>/<harness>/<agent>` | Exact spool directory shared by the MCP server and hooks. |
+| `CM_PUSH` | `auto` | Delivery mode: `auto` (push when the session's inbox socket is available, otherwise hooks), `socket` (push only), `hook` (hooks only), `off` (leave incoming messages pending). |
 
 The full agent address is `CM_MACHINE/CM_HARNESS/CM_AGENT`, for example
 `workstation-01/claude-code/claude-code-1`. Components are 1–64 characters and
@@ -110,6 +113,47 @@ Hooks are fail-open: any error produces no output and exit code 0, so a broken
 hub or spool cannot block a prompt. The prompt hook reads at most 20 messages
 and roughly 8 KiB of context per turn; leftovers stay pending for the next
 prompt. Only messages actually shown are marked consumed.
+
+## Push delivery
+
+By default (`CM_PUSH=auto`) the MCP server **pushes** incoming peer messages
+into the running Claude Code session instead of waiting for the next
+`UserPromptSubmit` hook. Claude Code binds a per-session inbox socket and
+exports its path and token to child processes as
+`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`; the adapter
+connects to that socket and writes two newline-delimited JSON frames:
+
+```text
+{"type":"auth","token":"<session token>"}
+{"type":"user","message":{"role":"user","content":"<peer context>"}}
+```
+
+When the session is idle, Claude Code starts a new turn for the message, so
+peer messages arrive without a user prompt. This is the transport Claude Code
+uses for native cross-session messages; its frame contract is an internal
+interface, so the adapter treats a push as best effort.
+
+- **Fallback**: a failed push leaves the envelope pending, and the
+  `UserPromptSubmit` hook injects it on the next prompt.
+- **No duplicates**: while a push is in flight the message is marked in
+  `<spool>/pushed/`; the hook skips those ids and the marker is removed on
+  failure (or by `consume` on success).
+- **Versions**: cross-session messaging requires Claude Code v2.1.224+ on
+  macOS/Linux and v2.1.234+ on native Windows. Without the two environment
+  variables `CM_PUSH=auto` falls back to hooks; `CM_PUSH=socket` logs a warning
+  and also leaves messages pending.
+- **Trust**: project hooks from settings files are held back in interactive
+  sessions until the workspace is trusted. Push delivery does not depend on
+  that trust and keeps working where hooks cannot load.
+- **Inbound policy**: a push is considered delivered once the frames are
+  written to the socket; the adapter then consumes and acks. If the session's
+  `crossSessionInbound` setting holds or refuses peer messages, or a
+  permission-mode parity hold applies, Claude Code can defer or drop the
+  message even though the hub ack already went out. Keep the default inbound
+  policy (`accept`) for push mode.
+- `cm_whoami` reports the active mode and whether a socket was found under
+  `push: {mode, socket}`.
+- The session token is never logged; only the socket path appears in errors.
 
 ## Tools
 

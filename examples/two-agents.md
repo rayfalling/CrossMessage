@@ -74,6 +74,7 @@ Restart Claude Code so it loads the MCP server and hooks, then verify in the ses
 
 - `cm_whoami` returns the full address `workstation-01/claude-code/builder`.
 - `cm_list_agents` runs without an authentication error (machine B is not connected yet, so only A appears).
+- `cm_whoami` also reports `push: {"mode": "auto", "socket": true}` when active push is available. With `socket: false`, incoming messages wait for the hook fallback.
 
 If you set `CM_*` only inside `.mcp.json`, the hooks will not see them — the hook process is a separate process started from the shell. Export them there (as above) or configure them at the user level.
 
@@ -116,6 +117,8 @@ Verify:
 
 Both adapters are online now, so this is the first point where `cm_send` can reach a peer. Use the **full address** in every peer target; the short agent name is not enough. Addresses are matched exactly and case-sensitively.
 
+With the Claude Code adapter's default `CM_PUSH=auto`, a direct message is pushed into the receiving session's inbox socket: an idle session starts a new turn immediately, even though nobody typed a prompt. `cm_inbox` is still useful to peek at the spool, to consume messages explicitly, and for sessions running with `CM_PUSH=hook` (or when the push was held by the session's inbound policy).
+
 **Direct message, A -> B.** On machine A, take the full address from `cm_list_agents` and call `cm_send` with that as the target. On machine B, `cm_inbox` shows a message from `workstation-01/claude-code/builder`; acknowledge it with `cm_ack`.
 
 **Direct message, B -> A.** Repeat in the other direction and acknowledge on machine A.
@@ -149,7 +152,7 @@ When both directions, the room exchange, and the file hash all pass, this run is
 | `cm_send` cannot find the peer | `to.agent.name` must be the full `machine/harness/name` (`macbook/dsh/main`), exact case. Re-read it from `cm_list_agents`; `CM_AGENT` changes the address. |
 | Connection refused or reset | `CM_HUB` must be `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`, with no `/ws` suffix (`/ws` and the HTTP base are derived automatically). Check the Hub is listening on an address machine B can reach, the firewall rule, and the VPN/tunnel route. |
 | Connection drops, then recovers | The adapters reconnect with backoff. A reconnect with the same address takes over the previous live connection; do not run two instances with the same address. Watch the Hub log for the disconnect reason. |
-| Claude hook never surfaces a message | The hook process inherits the shell environment, not `.mcp.json`. Export the same `CM_*` values, and make `CM_SPOOL_DIR` identical in the MCP entry and the shell — or leave it unset so both use the same default and set `CM_AGENT` explicitly. Confirm the `uv run --directory <repo>/Agent/claude crossmessage-hook ...` commands in your settings point at the checkout. |
+| Claude hook never surfaces a message | First check `cm_whoami` → `push`: with `socket: true` the message should arrive without a prompt. If `socket: false` (push unavailable), the hook process inherits the shell environment, not `.mcp.json`. Export the same `CM_*` values, and make `CM_SPOOL_DIR` identical in the MCP entry and the shell — or leave it unset so both use the same default and set `CM_AGENT` explicitly. Confirm the `uv run --directory <repo>/Agent/claude crossmessage-hook ...` commands in your settings point at the checkout. In an interactive session, project hooks from settings files also stay disabled until the workspace is trusted. |
 | DSH plugin does not load | Re-run `npm run build`; confirm the patch URL is an absolute `file://` URL to an existing `dist/index.js` on that machine; Node must be >=22; restart the harness. |
 | File download hash mismatch | The download was corrupted or truncated. Retry; the receiver must always verify `sha256` against the message's `file_id` and must treat the sender-supplied filename as metadata, not a path. |
 | TLS error at a proxy | The Hub is plaintext. Terminate TLS at the proxy/tunnel and point `CM_HUB` at the endpoint that proxy exposes. |

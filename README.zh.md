@@ -85,6 +85,7 @@ curl http://<hub-host>:<port>/health
 | `CM_AGENT` | 地址中的 name 段。两个 adapter 都建议显式设置：Claude 未设置时按 `claude-<sha256(cwd)[:8]>` 派生；DSH 未设置时使用 `dsh-<session prefix>` |
 | `CM_HARNESS` | 地址中的 harness 段；Claude 默认 `claude-code`，DSH 默认 `dsh` |
 | `CM_SPOOL_DIR` | 仅 Claude：可选的 spool 目录，默认 `~/.crossmessage/spool/<machine>/<harness>/<agent>`。MCP server 与 hooks 必须使用同一值（或同一 `CM_AGENT`）；相对路径按各自进程的 cwd 解释 |
+| `CM_PUSH` | 仅 Claude：`auto`（默认，有会话 inbox socket 时主动推送，否则走 hook）、`socket`、`hook` 或 `off` |
 
 代理地址为 `machine/harness/name`。向对端发送时必须使用完整地址——见 [Agent/README.md](Agent/README.md)。
 
@@ -115,6 +116,8 @@ MCP 条目在 `env` 块中携带 Hub 配置；token 通过环境变量展开，�
 
 Hooks 配置在 `UserPromptSubmit` 与 `Stop` 事件上，调用上面两个 `crossmessage-hook` 子命令。hook 进程需要与 MCP server 相同的 `CM_*` 环境，尤其是同一个 `CM_SPOOL_DIR`——消息正是经由该 spool 交给会话的。完整说明见 [Agent/claude/README.md](Agent/claude/README.md)。
 
+MCP server 也会**主动推送**：Claude Code 会把每个会话的 inbox socket 路径与 token（`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`）导出给子进程，适配器直接向该 socket 投递消息。默认 `CM_PUSH=auto` 下，空闲会话收到消息会立即开始新一轮对话，不需要用户输入 prompt；socket 不可用时回退到 `UserPromptSubmit` hook。契约、版本要求与入站策略限制见 [Push delivery](Agent/claude/README.md#push-delivery)。
+
 ### DeepSeek Harness adapter（`Agent/dsh/`）
 
 TypeScript Cordis plugin，包名 `crossmessage-dsh-plugin`，Node >=22，无运行时依赖。
@@ -137,7 +140,7 @@ npm run build
 
 ### 端到端演练
 
-[`examples/two-agents.md`](examples/two-agents.md) 给出 Windows <-> macOS/Linux 的完整流程：Hub、两台机器各一个 adapter、双向点对点消息、房间，以及带哈希校验的文件传输。
+[`examples/two-agents.md`](examples/two-agents.md) 给出 Windows <-> macOS/Linux 的完整流程：Hub、两台机器各一个 adapter、双向点对点消息、房间，以及带哈希校验的文件传输。Claude Code 一侧的消息通过 inbox socket 主动推送抵达，直发消息无需 prompt 即可开始一轮对话；`cm_inbox` 仍可用于窥视，以及 hook 回退模式下的会话。
 
 ## 协议摘要
 
@@ -159,6 +162,7 @@ npm run build
 - [x] Protocol v1 —— 稳定（本阶段冻结）
 - [x] Hub 实现 —— 已实现
 - [x] Claude Code adapter（Python MCP server + `UserPromptSubmit`/`Stop` hooks）—— 已实现
+- [x] Claude Code 主动推送（session inbox socket，`CM_PUSH`）—— 已实现
 - [x] DeepSeek Harness adapter（TypeScript Cordis plugin）—— 已实现
 - [ ] 双机验证（Windows <-> macOS/Linux）—— 待完成
 

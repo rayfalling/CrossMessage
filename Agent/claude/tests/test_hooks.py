@@ -81,3 +81,48 @@ def test_hook_main_emits_prefix_and_consumes(monkeypatch, tmp_path) -> None:
     assert context.index(UNTRUSTED_MESSAGE_PREFIX) < context.index("peer-payload-hook")
     assert spool.pending_count() == 0
     assert spool.read_consumed(envelope["id"]) is not None
+
+
+def test_hook_skips_messages_owned_by_an_active_push(monkeypatch, tmp_path) -> None:
+    spool = Spool(tmp_path / "spool")
+    pushed = _envelope("pushed-payload")
+    pending = _envelope("still-pending")
+    spool.write_pending(pushed)
+    spool.write_pending(pending)
+    spool.mark_pushed(pushed["id"])
+    monkeypatch.setenv("CM_SPOOL_DIR", str(spool.root))
+    monkeypatch.setenv("CM_MACHINE", "m")
+    monkeypatch.setenv("CM_AGENT", "local")
+    monkeypatch.setenv("CM_TOKEN", "dummy")
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps({"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path)})
+        ),
+    )
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+
+    assert hooks.main(["user-prompt-submit"]) == 0
+
+    context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+    assert "still-pending" in context
+    assert "pushed-payload" not in context
+    assert spool.is_pending(pushed["id"]) is True
+    assert spool.is_pending(pending["id"]) is False
+
+    # Once the push is abandoned, a later prompt delivers the message.
+    spool.unmark_pushed(pushed["id"])
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        io.StringIO(
+            json.dumps({"hook_event_name": "UserPromptSubmit", "cwd": str(tmp_path)})
+        ),
+    )
+    assert hooks.main(["user-prompt-submit"]) == 0
+    context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
+    assert "pushed-payload" in context
