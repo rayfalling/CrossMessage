@@ -12,11 +12,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::AppState;
+use crate::auth::{AuthKind, AuthMode, CredentialRecord, credential_hash};
 use crate::error::{ErrorCode, HubError};
 use crate::net::ws::{Outbound, writer};
 use crate::protocol::{
-    AgentInfo, ClientFrame, Codec, Envelope, Hello, PROTOCOL_VERSION, RoomAction,
-    RoomResponseAction, ServerFrame, WireFrame, validate_agent_info, validate_room_name,
+    AgentInfo, ClientFrame, Codec, Envelope, Hello, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    RoomAction, RoomResponseAction, ServerFrame, WireFrame, validate_agent_info,
+    validate_room_name,
 };
 use crate::registry::AgentEntry;
 use crate::router;
@@ -35,26 +37,40 @@ pub async fn run(
         Err(()) => return,
     };
 
-    let (codec, agent_info) = match accept_hello(&state, hello) {
+    let accepted = match accept_hello(&state, hello).await {
         Ok(accepted) => accepted,
         Err(failure) => {
             failure.send(&mut sink).await;
             return;
         }
     };
+    let AcceptedHello {
+        codec,
+        agent: agent_info,
+        protocol,
+        auth,
+    } = accepted;
 
     let (tx, rx) = mpsc::channel(state.cfg.outbound_queue);
     let cancel = CancellationToken::new();
     let conn_id = Uuid::now_v7();
-    let (agent_id, entry) = resolve_and_register(
+    let (agent_id, entry) = match resolve_and_register(
         &state,
         &agent_info,
+        &auth,
         codec,
         conn_id,
         tx.clone(),
         cancel.clone(),
     )
-    .await;
+    .await
+    {
+        Ok(registered) => registered,
+        Err(failure) => {
+            failure.send(&mut sink).await;
+            return;
+        }
+    };
 
     let persisted_rooms = match state.store.rooms_for(agent_id).await {
         Ok(rooms) => rooms,
@@ -90,7 +106,7 @@ pub async fn run(
 
     let welcome = ServerFrame::Welcome {
         agent_id,
-        protocol: PROTOCOL_VERSION,
+        protocol,
         codec,
         agents: state.registry.summaries(),
         pending,
@@ -220,11 +236,12 @@ async fn enqueue_replay(
 async fn resolve_and_register(
     state: &AppState,
     info: &AgentInfo,
+    auth: &AuthKind,
     codec: Codec,
     conn_id: Uuid,
     tx: mpsc::Sender<Outbound>,
     cancel: CancellationToken,
-) -> (Uuid, Arc<AgentEntry>) {
+) -> Result<(Uuid, Arc<AgentEntry>), HelloFailure> {
     let address = info.address();
     let _gate = state.identity_gate.lock().await;
 
@@ -236,6 +253,42 @@ async fn resolve_and_register(
             id
         }
     };
+
+    if let AuthKind::Credential(record) = auth {
+        if let Some(bound) = record.agent_id {
+            if info.id.is_some_and(|claimed| claimed != bound) {
+                return Err(HelloFailure::new(
+                    ErrorCode::CredentialMismatch,
+                    "agent id does not match the credential binding",
+                ));
+            }
+            if record
+                .address
+                .as_deref()
+                .is_some_and(|bound| bound != address)
+            {
+                // Rename is handled in a later v2 phase; until then an address
+                // change with the same credential is rejected rather than
+                // silently creating a second identity.
+                return Err(HelloFailure::new(
+                    ErrorCode::CredentialMismatch,
+                    "address does not match the credential binding",
+                ));
+            }
+        } else {
+            if let Err(err) = state
+                .store
+                .bind_credential(&record.hash, id, &address)
+                .await
+            {
+                tracing::error!(%err, "failed to bind credential");
+                return Err(HelloFailure::new(
+                    ErrorCode::Internal,
+                    "failed to bind credential",
+                ));
+            }
+        }
+    }
 
     if let Some(previous) = state.registry.evict(id) {
         tracing::info!(
@@ -256,7 +309,7 @@ async fn resolve_and_register(
         now_ms(),
     ));
     state.registry.insert(entry.clone());
-    (id, entry)
+    Ok((id, entry))
 }
 
 struct HelloFailure {
@@ -370,26 +423,98 @@ async fn read_hello(
     }
 }
 
-fn accept_hello(state: &AppState, hello: Hello) -> Result<(Codec, AgentInfo), HelloFailure> {
-    // Authentication comes first: missing, empty, and wrong tokens are all
-    // `unauthorized`, even if the protocol version is also wrong.
-    if hello.token.is_empty() || !ct_eq_str(&hello.token, &state.cfg.token) {
-        return Err(HelloFailure::new(ErrorCode::Unauthorized, "invalid token"));
-    }
-    if hello.protocol != PROTOCOL_VERSION {
+struct AcceptedHello {
+    codec: Codec,
+    agent: AgentInfo,
+    protocol: u8,
+    auth: AuthKind,
+}
+
+async fn accept_hello(state: &AppState, hello: Hello) -> Result<AcceptedHello, HelloFailure> {
+    if hello.protocol != PROTOCOL_VERSION && hello.protocol != PROTOCOL_VERSION_V2 {
         return Err(HelloFailure::new(
             ErrorCode::ProtocolMismatch,
             format!(
-                "unsupported protocol version {}; this hub speaks version {}",
-                hello.protocol, PROTOCOL_VERSION
+                "unsupported protocol version {}; this hub speaks versions 1 and {PROTOCOL_VERSION_V2}",
+                hello.protocol
             ),
         ));
     }
+
+    let auth = if hello.protocol == PROTOCOL_VERSION {
+        if state.cfg.auth_mode == AuthMode::PerAgent {
+            return Err(HelloFailure::new(
+                ErrorCode::ProtocolMismatch,
+                "per-agent mode requires protocol 2",
+            ));
+        }
+        if hello.token.is_empty() || !ct_eq_str(&hello.token, &state.cfg.token) {
+            return Err(HelloFailure::new(ErrorCode::Unauthorized, "invalid token"));
+        }
+        AuthKind::Shared
+    } else if state.cfg.auth_mode != AuthMode::Shared && !hello.credential.is_empty() {
+        AuthKind::Credential(verify_credential(state, &hello.credential).await?)
+    } else if hello.token.is_empty()
+        || !ct_eq_str(&hello.token, &state.cfg.token)
+        || state.cfg.auth_mode == AuthMode::PerAgent
+    {
+        return Err(HelloFailure::new(
+            ErrorCode::Unauthorized,
+            "invalid credential",
+        ));
+    } else {
+        AuthKind::Shared
+    };
+
+    if hello.protocol == PROTOCOL_VERSION_V2 && state.cfg.auth_mode == AuthMode::Shared {
+        return Err(HelloFailure::new(
+            ErrorCode::ProtocolMismatch,
+            "protocol 2 requires auth.mode dual or per-agent",
+        ));
+    }
+
     let codec = Codec::negotiate(&hello.codecs)
         .map_err(|message| HelloFailure::new(ErrorCode::UnsupportedCodec, message))?;
     validate_agent_info(&hello.agent)
         .map_err(|message| HelloFailure::new(ErrorCode::InvalidFrame, message))?;
-    Ok((codec, hello.agent))
+    for room in &hello.agent.rooms {
+        validate_room_name(room)
+            .map_err(|message| HelloFailure::new(ErrorCode::InvalidFrame, message))?;
+    }
+    Ok(AcceptedHello {
+        codec,
+        agent: hello.agent,
+        protocol: hello.protocol,
+        auth,
+    })
+}
+
+async fn verify_credential(
+    state: &AppState,
+    credential: &str,
+) -> Result<CredentialRecord, HelloFailure> {
+    let hash = credential_hash(&state.cfg.pepper, credential);
+    match state.store.credential_by_hash(&hash).await {
+        Ok(Some(record)) if record.revoked => Err(HelloFailure::new(
+            ErrorCode::CredentialRevoked,
+            "credential revoked",
+        )),
+        Ok(Some(record)) if record.expires_at.is_some_and(|expires| expires <= now_ms()) => Err(
+            HelloFailure::new(ErrorCode::CredentialExpired, "credential expired"),
+        ),
+        Ok(Some(record)) => Ok(record),
+        Ok(None) => Err(HelloFailure::new(
+            ErrorCode::Unauthorized,
+            "invalid credential",
+        )),
+        Err(err) => {
+            tracing::error!(%err, "failed to look up credential");
+            Err(HelloFailure::new(
+                ErrorCode::Internal,
+                "credential lookup failed",
+            ))
+        }
+    }
 }
 
 async fn handle_message(state: &Arc<AppState>, entry: &Arc<AgentEntry>, message: Message) -> bool {

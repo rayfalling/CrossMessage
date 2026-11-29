@@ -15,17 +15,23 @@ pub use envelope::{
     RoomAck, TextBody, To,
 };
 
-/// Protocol version understood by this hub.
+/// Protocol version understood by this hub (v1 compatibility).
 pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Highest protocol version understood by this hub.
+pub const PROTOCOL_VERSION_V2: u8 = 2;
 
 /// First client frame. Always JSON, regardless of the negotiated codec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub protocol: u8,
-    /// Missing, null, or empty is reported as `unauthorized`, not
-    /// `invalid_frame`.
+    /// v1 shared token. Missing, null, or empty is reported as `unauthorized`,
+    /// not `invalid_frame`.
     #[serde(default, deserialize_with = "deserialize_token")]
     pub token: String,
+    /// v2 per-agent credential.
+    #[serde(default)]
+    pub credential: String,
     #[serde(default)]
     pub codecs: Vec<String>,
     pub agent: AgentInfo,
@@ -296,6 +302,9 @@ mod tests {
             machine: "m1".to_string(),
             harness: "cc".to_string(),
             name: "bob".to_string(),
+            id: None,
+            rooms: Vec::new(),
+            session: None,
             cwd: None,
             ip: None,
             port: None,

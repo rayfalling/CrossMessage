@@ -9,6 +9,18 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
+use crate::auth::{AuthMode, Role};
+
+/// Static credential declared in the TOML file. The raw credential never
+/// appears here; only its HMAC-SHA-256 verifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaticCredential {
+    pub address: String,
+    pub role: Role,
+    pub hmac_sha256: String,
+    pub expires_at: Option<i64>,
+}
+
 /// Upper bounds keep `mpsc::channel`, `Semaphore::new`, and ms→i64 casts in a
 /// safe range.
 const MAX_BYTES: usize = 1024 * 1024 * 1024;
@@ -22,6 +34,10 @@ pub struct Config {
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
     pub token: String,
+    pub auth_mode: AuthMode,
+    pub pepper: String,
+    pub enrollment: bool,
+    pub static_credentials: Vec<StaticCredential>,
     pub max_message_bytes: usize,
     pub max_file_bytes: u64,
     pub hello_timeout: Duration,
@@ -42,6 +58,10 @@ impl Default for Config {
             bind: "127.0.0.1:8787".parse().expect("static address is valid"),
             data_dir: PathBuf::from("Hub/data"),
             token: String::new(),
+            auth_mode: AuthMode::Shared,
+            pepper: String::new(),
+            enrollment: false,
+            static_credentials: Vec::new(),
             max_message_bytes: 1024 * 1024,
             max_file_bytes: 512 * 1024 * 1024,
             hello_timeout: Duration::from_secs(10),
@@ -94,6 +114,21 @@ struct ServerSection {
 #[serde(deny_unknown_fields)]
 struct AuthSection {
     token: Option<String>,
+    mode: Option<AuthMode>,
+    pepper: Option<String>,
+    enrollment: Option<bool>,
+    #[serde(default)]
+    credentials: Vec<StaticCredentialFile>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StaticCredentialFile {
+    address: String,
+    role: Role,
+    hmac_sha256: String,
+    #[serde(default)]
+    expires_at: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -158,6 +193,23 @@ impl Config {
         }
         if let Some(token) = file.auth.token {
             self.token = token;
+        }
+        if let Some(mode) = file.auth.mode {
+            self.auth_mode = mode;
+        }
+        if let Some(pepper) = file.auth.pepper {
+            self.pepper = pepper;
+        }
+        if let Some(enrollment) = file.auth.enrollment {
+            self.enrollment = enrollment;
+        }
+        for credential in file.auth.credentials {
+            self.static_credentials.push(StaticCredential {
+                address: credential.address,
+                role: credential.role,
+                hmac_sha256: credential.hmac_sha256,
+                expires_at: credential.expires_at,
+            });
         }
         if let Some(v) = file.limits.max_message_bytes {
             self.max_message_bytes = v;
@@ -224,13 +276,33 @@ impl Config {
     /// Validate the effective configuration. Called by [`Config::load`] and by
     /// `Hub::open` so embedded callers cannot bypass it.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.token.is_empty() {
-            bail!(
-                "no hub token configured (set [auth].token in the TOML file, CM_HUB_TOKEN, or --token)"
-            );
+        if self.auth_mode != AuthMode::PerAgent {
+            if self.token.is_empty() {
+                bail!(
+                    "no hub token configured (set [auth].token in the TOML file, CM_HUB_TOKEN, or --token)"
+                );
+            }
+            if self.token.len() < 8 {
+                bail!("hub token is too short; use at least 8 characters");
+            }
         }
-        if self.token.len() < 8 {
-            bail!("hub token is too short; use at least 8 characters");
+        if self.auth_mode != AuthMode::Shared && self.pepper.chars().count() < 16 {
+            bail!("auth.pepper must be at least 16 characters when auth.mode is dual or per-agent");
+        }
+        let mut seen_addresses = std::collections::HashSet::new();
+        for credential in &self.static_credentials {
+            crate::protocol::validate_address(&credential.address).map_err(|message| {
+                anyhow::anyhow!("invalid auth.credentials address: {message}")
+            })?;
+            if !seen_addresses.insert(credential.address.clone()) {
+                bail!("duplicate auth.credentials address: {}", credential.address);
+            }
+            if !crate::auth::is_hash_hex(&credential.hmac_sha256) {
+                bail!(
+                    "auth.credentials hmac_sha256 for {} must be 64 lowercase hex characters",
+                    credential.address
+                );
+            }
         }
         if self.max_message_bytes == 0 {
             bail!("max_message_bytes must be greater than zero");

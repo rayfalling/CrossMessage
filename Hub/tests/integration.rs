@@ -483,11 +483,15 @@ async fn bad_token_is_rejected() -> anyhow::Result<()> {
     let hello = crossmessage_hub::protocol::Hello {
         protocol: 1,
         token: "definitely-not-the-token".to_string(),
+        credential: String::new(),
         codecs: vec!["json".to_string()],
         agent: AgentInfo {
             machine: "m1".to_string(),
             harness: "cc".to_string(),
             name: "eve".to_string(),
+            id: None,
+            rooms: Vec::new(),
+            session: None,
             cwd: None,
             ip: None,
             port: None,

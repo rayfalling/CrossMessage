@@ -1,5 +1,6 @@
 //! HTTP surface: health, agent listing, WebSocket upgrade, and file transfer.
 
+pub mod credentials;
 pub mod files;
 
 use std::sync::Arc;
@@ -10,9 +11,10 @@ use axum::extract::DefaultBodyLimit;
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 
 use crate::AppState;
+use crate::auth::{AuthIdentity, AuthMode, credential_hash};
 use crate::error::HubError;
 use crate::net::ws::ws_handler;
 use crate::util::{ct_eq_str, now_ms};
@@ -21,6 +23,12 @@ pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
         .route("/health", get(health))
         .route("/api/agents", get(agents))
+        .route("/api/enroll", post(credentials::enroll))
+        .route("/api/credentials/{agent_id}", delete(credentials::revoke))
+        .route(
+            "/api/credentials/{agent_id}/rotate",
+            post(credentials::rotate),
+        )
         .route("/ws", get(ws_handler))
         .route("/files", post(files::upload))
         .route("/files/{file_id}", get(files::download))
@@ -56,8 +64,8 @@ async fn health(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 }
 
 async fn agents(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Response {
-    if !authorized(&headers, &state.cfg.token) {
-        return error_response(&HubError::Unauthorized);
+    if let Err(err) = authenticate(&state, &headers).await {
+        return error_response(&err);
     }
     Json(serde_json::json!({
         "agents": state.registry.summaries(),
@@ -66,17 +74,59 @@ async fn agents(State(state): State<Arc<AppState>>, headers: HeaderMap) -> Respo
     .into_response()
 }
 
-pub(crate) fn authorized(headers: &HeaderMap, token: &str) -> bool {
-    let Some(value) = headers
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let value = headers
         .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
+        .and_then(|value| value.to_str().ok())?;
+    let (scheme, credential) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then_some(credential)
+}
+
+/// Authenticate an HTTP bearer token. The v1 shared token is accepted only in
+/// `shared`/`dual` mode and acts as an admin (legacy full trust). In
+/// `per-agent` mode only a per-agent credential is accepted.
+pub(crate) async fn authenticate(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthIdentity, HubError> {
+    let Some(raw) = bearer_token(headers) else {
+        return Err(HubError::Unauthorized);
     };
-    let Some((scheme, credential)) = value.split_once(' ') else {
-        return false;
-    };
-    scheme.eq_ignore_ascii_case("bearer") && ct_eq_str(credential, token)
+    if state.cfg.auth_mode != AuthMode::PerAgent && ct_eq_str(raw, &state.cfg.token) {
+        return Ok(AuthIdentity::shared_admin());
+    }
+    if state.cfg.auth_mode == AuthMode::Shared {
+        return Err(HubError::Unauthorized);
+    }
+    let hash = credential_hash(&state.cfg.pepper, raw);
+    let record = state
+        .store
+        .credential_by_hash(&hash)
+        .await
+        .map_err(|err| {
+            tracing::error!(%err, "failed to look up credential");
+            HubError::Internal("credential lookup failed".to_string())
+        })?
+        .ok_or(HubError::Unauthorized)?;
+    if record.revoked {
+        return Err(HubError::CredentialRevoked);
+    }
+    if record.expires_at.is_some_and(|expires| expires <= now_ms()) {
+        return Err(HubError::CredentialExpired);
+    }
+    Ok(AuthIdentity::from_credential(&record))
+}
+
+pub(crate) async fn require_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<AuthIdentity, HubError> {
+    let identity = authenticate(state, headers).await?;
+    if identity.is_admin() {
+        Ok(identity)
+    } else {
+        Err(HubError::NotAuthorized)
+    }
 }
 
 pub(crate) fn error_response(err: &HubError) -> Response {

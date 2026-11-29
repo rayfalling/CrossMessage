@@ -19,6 +19,7 @@ use redb::{Database, ReadableTable, TableDefinition};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::{AuthorizationRecord, CredentialRecord};
 use crate::error::HubError;
 use crate::protocol::{AgentInfo, Envelope, RoomAck};
 use crate::store::jsonl;
@@ -32,8 +33,11 @@ const ROOM_CURSORS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("room_c
 const AGENT_ROOMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("agent_rooms");
 const FILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("files");
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
+const CREDENTIALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("credentials");
+const AGENT_CREDENTIALS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("agent_credentials");
+const AUTHORIZATIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("authorizations");
 
-const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 8] = [
+const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 11] = [
     AGENTS,
     INBOX,
     INBOX_BY_ID,
@@ -42,6 +46,9 @@ const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 8] = 
     AGENT_ROOMS,
     FILES,
     META,
+    CREDENTIALS,
+    AGENT_CREDENTIALS,
+    AUTHORIZATIONS,
 ];
 
 /// One-time marker for building the `agent_rooms` index from legacy cursors.
@@ -612,6 +619,259 @@ impl Store {
         .await
         .context("store task panicked")??;
         Ok(records)
+    }
+
+    /// Insert or replace a credential verifier and (when bound) its agent index.
+    pub async fn upsert_credential(&self, record: CredentialRecord) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(&record)?;
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(CREDENTIALS)?;
+                table.insert(record.hash.as_bytes(), bytes.as_slice())?;
+            }
+            if let Some(agent_id) = record.agent_id {
+                let mut index = write.open_table(AGENT_CREDENTIALS)?;
+                index.insert(agent_bytes(agent_id).as_slice(), record.hash.as_bytes())?;
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+        .context("store task panicked")??;
+        Ok(())
+    }
+
+    pub async fn credential_by_hash(&self, hash: &str) -> anyhow::Result<Option<CredentialRecord>> {
+        let key = hash.as_bytes().to_vec();
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<CredentialRecord>> {
+            let read = db.begin_read()?;
+            let table = read.open_table(CREDENTIALS)?;
+            let Some(value) = table.get(key.as_slice())? else {
+                return Ok(None);
+            };
+            Ok(Some(serde_json::from_slice(value.value())?))
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    pub async fn credential_for_agent(
+        &self,
+        agent_id: Uuid,
+    ) -> anyhow::Result<Option<CredentialRecord>> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<CredentialRecord>> {
+            let read = db.begin_read()?;
+            let index = read.open_table(AGENT_CREDENTIALS)?;
+            let Some(hash) = index.get(agent_bytes(agent_id).as_slice())? else {
+                return Ok(None);
+            };
+            let table = read.open_table(CREDENTIALS)?;
+            let Some(value) = table.get(hash.value())? else {
+                return Ok(None);
+            };
+            Ok(Some(serde_json::from_slice(value.value())?))
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    /// Bind an unbound credential to an agent id and address. Refuses to
+    /// overwrite a different credential already bound to the same id.
+    pub async fn bind_credential(
+        &self,
+        hash: &str,
+        agent_id: Uuid,
+        address: &str,
+    ) -> anyhow::Result<CredentialRecord> {
+        let key = hash.as_bytes().to_vec();
+        let address = address.to_string();
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<CredentialRecord> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            let mut record = {
+                let table = write.open_table(CREDENTIALS)?;
+                let Some(value) = table.get(key.as_slice())? else {
+                    anyhow::bail!("credential no longer exists");
+                };
+                serde_json::from_slice::<CredentialRecord>(value.value())?
+            };
+            if let Some(bound) = record.agent_id
+                && bound != agent_id
+            {
+                anyhow::bail!("credential already bound to another agent");
+            }
+            {
+                let index = write.open_table(AGENT_CREDENTIALS)?;
+                if let Some(existing) = index.get(agent_bytes(agent_id).as_slice())?
+                    && existing.value() != key.as_slice()
+                {
+                    anyhow::bail!("agent already has a different credential");
+                }
+            }
+            record.agent_id = Some(agent_id);
+            record.address = Some(address);
+            let bytes = serde_json::to_vec(&record)?;
+            {
+                let mut table = write.open_table(CREDENTIALS)?;
+                table.insert(key.as_slice(), bytes.as_slice())?;
+            }
+            {
+                let mut index = write.open_table(AGENT_CREDENTIALS)?;
+                index.insert(agent_bytes(agent_id).as_slice(), key.as_slice())?;
+            }
+            write.commit()?;
+            Ok(record)
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    /// Mark the agent's credential revoked. The index is kept as a tombstone so
+    /// the credential cannot be silently rebound to a new identity.
+    pub async fn revoke_credential(&self, agent_id: Uuid) -> anyhow::Result<Option<Uuid>> {
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<Uuid>> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            let hash = {
+                let index = write.open_table(AGENT_CREDENTIALS)?;
+                let Some(value) = index.get(agent_bytes(agent_id).as_slice())? else {
+                    return Ok(None);
+                };
+                value.value().to_vec()
+            };
+            {
+                let mut table = write.open_table(CREDENTIALS)?;
+                let Some(value) = table.get(hash.as_slice())? else {
+                    return Ok(None);
+                };
+                let mut record = serde_json::from_slice::<CredentialRecord>(value.value())?;
+                record.revoked = true;
+                let bytes = serde_json::to_vec(&record)?;
+                drop(value);
+                table.insert(hash.as_slice(), bytes.as_slice())?;
+            }
+            write.commit()?;
+            Ok(Some(agent_id))
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    /// Replace the agent's credential with a new verifier, marking the old one
+    /// revoked. Returns the new record.
+    pub async fn replace_credential(
+        &self,
+        agent_id: Uuid,
+        mut new_record: CredentialRecord,
+    ) -> anyhow::Result<CredentialRecord> {
+        new_record.agent_id = Some(agent_id);
+        let new_hash = new_record.hash.clone();
+        let new_bytes = serde_json::to_vec(&new_record)?;
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<CredentialRecord> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            let old_hash = {
+                let index = write.open_table(AGENT_CREDENTIALS)?;
+                let Some(value) = index.get(agent_bytes(agent_id).as_slice())? else {
+                    anyhow::bail!("agent has no credential");
+                };
+                value.value().to_vec()
+            };
+            {
+                let mut table = write.open_table(CREDENTIALS)?;
+                let Some(value) = table.get(old_hash.as_slice())? else {
+                    anyhow::bail!("agent credential record is missing");
+                };
+                let mut old = serde_json::from_slice::<CredentialRecord>(value.value())?;
+                old.revoked = true;
+                let old_bytes = serde_json::to_vec(&old)?;
+                drop(value);
+                table.insert(old_hash.as_slice(), old_bytes.as_slice())?;
+                table.insert(new_hash.as_bytes(), new_bytes.as_slice())?;
+            }
+            {
+                let mut index = write.open_table(AGENT_CREDENTIALS)?;
+                index.insert(agent_bytes(agent_id).as_slice(), new_hash.as_bytes())?;
+            }
+            write.commit()?;
+            Ok(new_record)
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    pub async fn put_authorization(&self, record: AuthorizationRecord) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec(&record)?;
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            {
+                let mut table = write.open_table(AUTHORIZATIONS)?;
+                table.insert(agent_bytes(record.agent_id).as_slice(), bytes.as_slice())?;
+            }
+            write.commit()?;
+            Ok(())
+        })
+        .await
+        .context("store task panicked")??;
+        Ok(())
+    }
+
+    pub async fn authorization_for(
+        &self,
+        agent_id: Uuid,
+    ) -> anyhow::Result<Option<AuthorizationRecord>> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<AuthorizationRecord>> {
+            let read = db.begin_read()?;
+            let table = read.open_table(AUTHORIZATIONS)?;
+            let Some(value) = table.get(agent_bytes(agent_id).as_slice())? else {
+                return Ok(None);
+            };
+            Ok(Some(serde_json::from_slice(value.value())?))
+        })
+        .await
+        .context("store task panicked")?
+    }
+
+    pub async fn revoke_authorization(&self, agent_id: Uuid) -> anyhow::Result<bool> {
+        let db = self.db.clone();
+        let lock = self.writes.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let write = db.begin_write()?;
+            let mut found = false;
+            {
+                let table = write.open_table(AUTHORIZATIONS)?;
+                if let Some(value) = table.get(agent_bytes(agent_id).as_slice())? {
+                    let mut record = serde_json::from_slice::<AuthorizationRecord>(value.value())?;
+                    record.revoked_at = Some(now_ms());
+                    let bytes = serde_json::to_vec(&record)?;
+                    drop(value);
+                    let mut table = write.open_table(AUTHORIZATIONS)?;
+                    table.insert(agent_bytes(agent_id).as_slice(), bytes.as_slice())?;
+                    found = true;
+                }
+            }
+            write.commit()?;
+            Ok(found)
+        })
+        .await
+        .context("store task panicked")?
     }
 
     /// Persist a direct message in the recipient's inbox and return the

@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::AppState;
 use crate::error::HubError;
 use crate::files::{is_sha256_hex, sanitize_filename};
-use crate::http::{authorized, error_response, not_found};
+use crate::http::{authenticate, error_response, not_found};
 use crate::store::FileMeta;
 use crate::util::now_ms;
 
@@ -36,8 +36,8 @@ pub async fn upload(
     Query(query): Query<UploadQuery>,
     body: Body,
 ) -> Response {
-    if !authorized(&headers, &state.cfg.token) {
-        return error_response(&HubError::Unauthorized);
+    if let Err(err) = authenticate(&state, &headers).await {
+        return error_response(&err);
     }
 
     let raw_name = query
@@ -194,8 +194,8 @@ pub async fn download(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Response {
-    if !authorized(&headers, &state.cfg.token) {
-        return error_response(&HubError::Unauthorized);
+    if let Err(err) = authenticate(&state, &headers).await {
+        return error_response(&err);
     }
     if !is_sha256_hex(&id) {
         return error_response(&HubError::InvalidFrame(

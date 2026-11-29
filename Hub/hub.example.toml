@@ -8,9 +8,27 @@ bind = "127.0.0.1:8787"
 data_dir = "Hub/data"
 
 [auth]
+# shared   = v1 shared token only
+# dual     = shared token for v1 plus per-agent credentials (30-day migration)
+# per-agent = protocol 2 only; shared token is ignored
+mode = "shared"
 # PLACEHOLDER ONLY. Generate a real token, e.g. `openssl rand -hex 32`,
 # and prefer supplying it via CM_HUB_TOKEN instead of committing it.
 token = "REPLACE_ME_WITH_A_LONG_RANDOM_TOKEN"
+
+# Required for dual/per-agent. Keep it out of the database and version control;
+# losing or changing it invalidates every per-agent credential.
+# pepper = "REPLACE_ME_WITH_A_LONG_RANDOM_PEPPER"
+# Online enrollment is opt-in. Prefer static credentials for a fixed fleet.
+# enrollment = false
+
+# A static per-agent credential (verify with
+# `cm-hub --config Hub/hub.example.toml credential --address ...`).
+# [[auth.credentials]]
+# address = "workstation-01/claude-code/builder"
+# role = "agent"          # agent | host | admin
+# hmac_sha256 = "<64 lowercase hex>"
+# expires_at = 1763912945123  # optional epoch milliseconds
 
 [limits]
 max_message_bytes = 1048576      # 1 MiB per WebSocket frame

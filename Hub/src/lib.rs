@@ -4,6 +4,7 @@
 //! plane plus a small HTTP file-transfer API. See `protocol/v1.md` at the
 //! repository root for the wire protocol.
 
+pub mod auth;
 pub mod config;
 pub mod error;
 pub mod files;
@@ -26,6 +27,7 @@ use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+use crate::auth::CredentialRecord;
 use crate::config::Config;
 use crate::registry::Registry;
 use crate::rooms::Rooms;
@@ -62,6 +64,35 @@ impl Hub {
                 .await
                 .with_context(|| format!("opening data dir {}", cfg.data_dir.display()))?,
         );
+
+        // Seed statically configured credentials. Existing verifiers keep their
+        // bound agent id/address (rename is metadata); only role/expiry are
+        // refreshed from the file.
+        for declared in &cfg.static_credentials {
+            let existing = store
+                .credential_by_hash(&declared.hmac_sha256)
+                .await
+                .with_context(|| "loading static credential")?;
+            let record = match existing {
+                Some(mut record) => {
+                    record.role = declared.role;
+                    record.expires_at = declared.expires_at;
+                    record
+                }
+                None => CredentialRecord {
+                    hash: declared.hmac_sha256.clone(),
+                    agent_id: None,
+                    address: Some(declared.address.clone()),
+                    role: declared.role,
+                    created_at: crate::util::now_ms(),
+                    expires_at: declared.expires_at,
+                    revoked: false,
+                },
+            };
+            if let Err(err) = store.upsert_credential(record).await {
+                tracing::warn!(%err, address = %declared.address, "failed to seed static credential");
+            }
+        }
 
         let mut by_address: HashMap<String, Vec<AgentRecord>> = HashMap::new();
         for record in store.all_agent_records().await? {

@@ -13,6 +13,15 @@ pub struct AgentInfo {
     pub machine: String,
     pub harness: String,
     pub name: String,
+    /// Stable agent id claim (v2). Used to reconcile a rename across reconnect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<Uuid>,
+    /// Rooms to join at registration (v2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rooms: Vec<String>,
+    /// Opaque host session reference used for wake (v2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

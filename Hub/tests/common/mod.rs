@@ -9,7 +9,7 @@ use crossmessage_hub::config::Config;
 use crossmessage_hub::error::ErrorCode;
 use crossmessage_hub::protocol::{
     AgentInfo, AgentStatus, AgentSummary, ClientFrame, Codec, Envelope, Hello, IncomingMessage,
-    PROTOCOL_VERSION, RoomAck, ServerFrame, To,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, RoomAck, ServerFrame, To,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -228,27 +228,72 @@ pub async fn connect_to(
     name: &str,
     codecs: &[&str],
 ) -> anyhow::Result<(Client, ServerFrame)> {
+    connect_hello(
+        addr,
+        Hello {
+            protocol: PROTOCOL_VERSION,
+            token: token.to_string(),
+            credential: String::new(),
+            codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
+            agent: AgentInfo {
+                machine: machine.to_string(),
+                harness: harness.to_string(),
+                name: name.to_string(),
+                id: None,
+                rooms: Vec::new(),
+                session: None,
+                cwd: Some(format!("/tmp/{name}")),
+                ip: Some("10.0.0.1".to_string()),
+                port: Some(9000),
+                caps: vec!["file".to_string()],
+            },
+        },
+    )
+    .await
+}
+
+/// Connect with a v2 per-agent credential. `agent_id` is the stable-id claim.
+pub async fn connect_v2(
+    hub: &TestHub,
+    credential: &str,
+    machine: &str,
+    harness: &str,
+    name: &str,
+    agent_id: Option<Uuid>,
+    codecs: &[&str],
+) -> anyhow::Result<(Client, ServerFrame)> {
+    connect_hello(
+        hub.addr,
+        Hello {
+            protocol: PROTOCOL_VERSION_V2,
+            token: String::new(),
+            credential: credential.to_string(),
+            codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
+            agent: AgentInfo {
+                machine: machine.to_string(),
+                harness: harness.to_string(),
+                name: name.to_string(),
+                id: agent_id,
+                rooms: Vec::new(),
+                session: None,
+                cwd: Some(format!("/tmp/{name}")),
+                ip: Some("10.0.0.1".to_string()),
+                port: Some(9000),
+                caps: vec!["file".to_string()],
+            },
+        },
+    )
+    .await
+}
+
+async fn connect_hello(addr: SocketAddr, hello: Hello) -> anyhow::Result<(Client, ServerFrame)> {
     let url = format!("ws://{addr}/ws");
     let (mut ws, _) = connect_async(&url)
         .await
         .with_context(|| format!("connecting to {url}"))?;
 
-    let hello = Hello {
-        protocol: PROTOCOL_VERSION,
-        token: token.to_string(),
-        codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
-        agent: AgentInfo {
-            machine: machine.to_string(),
-            harness: harness.to_string(),
-            name: name.to_string(),
-            cwd: Some(format!("/tmp/{name}")),
-            ip: Some("10.0.0.1".to_string()),
-            port: Some(9000),
-            caps: vec!["file".to_string()],
-        },
-    };
     ws.send(WsMessage::Text(
-        serde_json::to_string(&ClientFrame::Hello(hello))?.into(),
+        serde_json::to_string(&ClientFrame::Hello(hello.clone()))?.into(),
     ))
     .await?;
 
@@ -264,7 +309,10 @@ pub async fn connect_to(
         Client {
             ws,
             id: agent_id,
-            address: format!("{machine}/{harness}/{name}"),
+            address: format!(
+                "{}/{}/{}",
+                hello.agent.machine, hello.agent.harness, hello.agent.name
+            ),
             codec,
         },
         welcome,

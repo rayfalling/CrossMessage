@@ -16,6 +16,11 @@ pub enum ErrorCode {
     RateLimited,
     UnsupportedCodec,
     ProtocolMismatch,
+    CredentialMismatch,
+    CredentialExpired,
+    CredentialRevoked,
+    CredentialExists,
+    NotAuthorized,
     Internal,
 }
 
@@ -31,6 +36,11 @@ impl ErrorCode {
             ErrorCode::RateLimited => "rate_limited",
             ErrorCode::UnsupportedCodec => "unsupported_codec",
             ErrorCode::ProtocolMismatch => "protocol_mismatch",
+            ErrorCode::CredentialMismatch => "credential_mismatch",
+            ErrorCode::CredentialExpired => "credential_expired",
+            ErrorCode::CredentialRevoked => "credential_revoked",
+            ErrorCode::CredentialExists => "credential_exists",
+            ErrorCode::NotAuthorized => "not_authorized",
             ErrorCode::Internal => "internal",
         }
     }
@@ -56,6 +66,16 @@ pub enum HubError {
     UnsupportedCodec,
     #[error("protocol mismatch")]
     ProtocolMismatch,
+    #[error("credential does not match the claimed identity")]
+    CredentialMismatch,
+    #[error("credential expired")]
+    CredentialExpired,
+    #[error("credential revoked")]
+    CredentialRevoked,
+    #[error("credential already exists")]
+    CredentialExists,
+    #[error("not authorized")]
+    NotAuthorized,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -76,6 +96,11 @@ impl HubError {
             HubError::RateLimited => ErrorCode::RateLimited,
             HubError::UnsupportedCodec => ErrorCode::UnsupportedCodec,
             HubError::ProtocolMismatch => ErrorCode::ProtocolMismatch,
+            HubError::CredentialMismatch => ErrorCode::CredentialMismatch,
+            HubError::CredentialExpired => ErrorCode::CredentialExpired,
+            HubError::CredentialRevoked => ErrorCode::CredentialRevoked,
+            HubError::CredentialExists => ErrorCode::CredentialExists,
+            HubError::NotAuthorized => ErrorCode::NotAuthorized,
             HubError::Internal(_) => ErrorCode::Internal,
         }
     }
@@ -92,6 +117,11 @@ impl HubError {
     pub fn http_status(&self) -> u16 {
         match self {
             HubError::Unauthorized => 401,
+            HubError::CredentialMismatch
+            | HubError::CredentialExpired
+            | HubError::CredentialRevoked => 401,
+            HubError::NotAuthorized => 403,
+            HubError::CredentialExists => 409,
             HubError::TooLarge => 413,
             HubError::RateLimited => 503,
             HubError::UnknownAgent(_) | HubError::NotJoined(_) => 404,
