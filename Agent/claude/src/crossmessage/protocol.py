@@ -241,6 +241,7 @@ def parse_target(target: Any) -> dict[str, Any]:
 
     * ``broadcast`` -> ``{"kind": "broadcast"}``
     * ``room:<name>`` -> ``{"kind": "room", "name": <name>}``
+    * ``id:<uuid>`` -> ``{"kind": "agent", "id": <uuid>}``
     * ``machine/harness/name`` -> ``{"kind": "agent", "name": <full address>}``
     """
 
@@ -263,6 +264,8 @@ def parse_target(target: Any) -> dict[str, Any]:
         return {"kind": "broadcast"}
     if target.startswith("room:"):
         return {"kind": "room", "name": validate_room_name(target[len("room:") :])}
+    if target.startswith("id:"):
+        return {"kind": "agent", "id": validate_message_id(target[len("id:") :])}
     validate_address(target)
     return {"kind": "agent", "name": target}
 

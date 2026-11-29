@@ -36,6 +36,21 @@ class TestTargets:
         target = parse_target("workstation-01/claude-code/builder")
         assert target == {"kind": "agent", "name": "workstation-01/claude-code/builder"}
 
+    def test_agent_id(self) -> None:
+        agent_id = "0192f3a4-1111-7abc-8def-0123456789ab"
+        assert parse_target(f"id:{agent_id}") == {"kind": "agent", "id": agent_id}
+        assert parse_target(f"id:{agent_id.upper()}") == {
+            "kind": "agent",
+            "id": agent_id,
+        }
+
+    @pytest.mark.parametrize(
+        "target", ["id:", "id:not-a-uuid", "id:../../etc/passwd", "id:  "]
+    )
+    def test_malformed_agent_id_rejected(self, target: str) -> None:
+        with pytest.raises(CrossMessageError):
+            parse_target(target)
+
     @pytest.mark.parametrize("short", ["builder", "claude-code/builder", "a/b/c/d"])
     def test_short_or_malformed_name_rejected(self, short: str) -> None:
         with pytest.raises(CrossMessageError) as info:

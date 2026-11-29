@@ -4,6 +4,7 @@ Examples::
 
     crossmessage agents
     crossmessage send workstation-01/claude-code/builder "hello"
+    crossmessage send id:<agent-uuid> "hello"      # also delivers while offline
     crossmessage send room:build "build is green" --kind notice
     crossmessage inbox --json
     crossmessage room join build
@@ -207,7 +208,7 @@ def _build_parser() -> argparse.ArgumentParser:
     whoami.set_defaults(func=_cmd_whoami)
 
     send = sub.add_parser("send", help="send a text message")
-    send.add_argument("to", help="machine/harness/name, room:<name>, or broadcast")
+    send.add_argument("to", help="machine/harness/name, id:<uuid>, room:<name>, or broadcast")
     send.add_argument("message")
     send.add_argument("--kind", default="text", choices=["text", "task", "result", "notice"])
     send.add_argument("--thread-id", default="")

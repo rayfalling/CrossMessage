@@ -535,10 +535,14 @@ async def cm_list_agents(filter: str = "") -> str:
 @server.tool(
     description=(
         "Send a text message to another agent, a room, or every online agent. "
-        "`to` must be a full machine/harness/name address, `room:<name>`, or "
-        "`broadcast`. `ack` is \"true\" by default; set \"false\" for an ephemeral "
-        "direct message. Room messages are always acknowledged and broadcast is "
-        "online-only. The hub does not return a sender-side id for a send. "
+        "`to` must be a full machine/harness/name address, `id:<uuid>` (the "
+        "stable agent id from cm_list_agents; this also stores the message while "
+        "the peer is offline), `room:<name>`, or `broadcast`. `ack` is \"true\" by "
+        "default; set \"false\" for an ephemeral direct message. Room messages are "
+        "always acknowledged and broadcast is online-only. A target-specific hub "
+        "error observed within the confirmation window (for example "
+        "`unknown_agent` or `not_joined`) is returned as an `error:` string "
+        "instead of `sent`; the hub has no positive send acknowledgement. "
         + SECURITY_NOTE
     )
 )

@@ -16,6 +16,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -152,6 +153,7 @@ async def make_client(hub: HubFixture) -> Any:
         *,
         harness: str = "claude-code",
         machine: str = "test-machine",
+        confirm_timeout: float = 0.0,
     ) -> HubClient:
         identity = Identity(machine=machine, harness=harness, name=name)
         client = HubClient(
@@ -163,6 +165,7 @@ async def make_client(hub: HubFixture) -> Any:
             connect_timeout=5.0,
             backoff_initial=0.1,
             backoff_max=1.0,
+            send_confirm_timeout=confirm_timeout,
         )
         await client.start()
         await client.wait_connected(10.0)
@@ -428,3 +431,60 @@ async def test_client_reconnects_after_hub_restart(tmp_path: Path) -> None:
         if restarted is not None:
             _stop_process(restarted)
         await client.close()
+
+
+async def test_send_unknown_agent_id_fails_with_confirmed_error(
+    hub: HubFixture, make_client: Any
+) -> None:
+    alpha = await make_client("alpha", confirm_timeout=2.0)
+    unknown = str(uuid.uuid4())
+
+    with pytest.raises(CrossMessageError) as info:
+        await alpha.send(f"id:{unknown}", "hello")
+
+    assert info.value.code == "unknown_agent"
+
+
+async def test_send_offline_address_fails_with_confirmed_error(
+    hub: HubFixture, make_client: Any
+) -> None:
+    beta = await make_client("beta", confirm_timeout=0.0)
+    address = beta.identity.address
+    await beta.close()
+
+    alpha = await make_client("alpha", confirm_timeout=2.0)
+    with pytest.raises(CrossMessageError) as info:
+        await alpha.send(address, "hello")
+
+    assert info.value.code == "unknown_agent"
+
+
+async def test_send_room_not_joined_fails_with_confirmed_error(
+    hub: HubFixture, make_client: Any
+) -> None:
+    alpha = await make_client("alpha", confirm_timeout=2.0)
+
+    with pytest.raises(CrossMessageError) as info:
+        await alpha.send("room:missing", "hello")
+
+    assert info.value.code == "not_joined"
+
+
+async def test_send_by_id_stores_for_offline_agent_and_replays(
+    hub: HubFixture, make_client: Any
+) -> None:
+    beta = await make_client("beta", confirm_timeout=0.0)
+    beta_id = beta.agent_id
+    assert beta_id is not None
+    await beta.close()
+
+    alpha = await make_client("alpha", confirm_timeout=1.0)
+    # No online match for an id target: the hub stores the message.
+    await alpha.send(f"id:{beta_id}", "offline hello")
+
+    received = Collector()
+    beta_again = await make_client("beta", received, confirm_timeout=0.0)
+    envelope = await received.get()
+    assert envelope["body"] == {"text": "offline hello"}
+    assert envelope["from"] == alpha.identity.address
+    await beta_again.ack([envelope["id"]])

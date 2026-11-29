@@ -50,6 +50,42 @@ logger = logging.getLogger(__name__)
 
 MessageHandler = Callable[[Mapping[str, Any]], Any | Awaitable[Any]]
 
+DEFAULT_SEND_CONFIRM_SECONDS = 1.0
+
+
+def _confirm_timeout_from_env() -> float:
+    """Read ``CM_SEND_CONFIRM_MS`` (milliseconds; 0 disables confirmation)."""
+
+    raw = os.environ.get("CM_SEND_CONFIRM_MS")
+    if raw is None or not raw.strip():
+        return DEFAULT_SEND_CONFIRM_SECONDS
+    try:
+        millis = float(raw)
+    except ValueError:
+        logger.warning("invalid CM_SEND_CONFIRM_MS=%r; using the default", raw)
+        return DEFAULT_SEND_CONFIRM_SECONDS
+    return max(millis, 0.0) / 1000.0
+
+
+def _error_applies_to(error: CrossMessageError, target: Mapping[str, Any]) -> bool:
+    """Whether a hub error names the target of a send.
+
+    Error frames carry no correlation id, so a confirmation window can only
+    attribute an error by the target it names (``unknown agent: <id|address>``,
+    ``not joined to room: <name>``).  Errors that name something else are left
+    for their own caller instead of failing an unrelated send.
+    """
+
+    message = error.message or ""
+    kind = target.get("kind")
+    if kind == "agent":
+        ident = target.get("id") or target.get("name")
+        return bool(ident) and str(ident) in message
+    if kind == "room":
+        name = target.get("name")
+        return bool(name) and str(name) in message
+    return False
+
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -154,6 +190,7 @@ class HubClient:
         max_frame_bytes: int = 8 * 1024 * 1024,
         ip: str | None = None,
         port: int = 0,
+        send_confirm_timeout: float | None = None,
     ) -> None:
         self.hub = hub
         self._token = token
@@ -188,6 +225,14 @@ class HubClient:
         self._status = "idle"
         self._generation = 0
         self._send_lock = asyncio.Lock()
+        self._send_confirm_timeout = (
+            _confirm_timeout_from_env()
+            if send_confirm_timeout is None
+            else max(send_confirm_timeout, 0.0)
+        )
+        self._send_confirm_lock = asyncio.Lock()
+        self._error_seq = 0
+        self._error_event = asyncio.Event()
 
     # -- lifecycle -----------------------------------------------------
 
@@ -449,6 +494,8 @@ class HubClient:
             error = error_from_frame(frame)
             self._last_error = str(error)
             self._last_error_frame = dict(frame)
+            self._error_seq += 1
+            self._error_event.set()
             logger.debug("hub error frame: %s", error)
             return
         logger.debug("ignoring unknown hub frame tag %r", tag)
@@ -517,7 +564,16 @@ class HubClient:
         reply_to: str | None = None,
         expires_at: int | None = None,
         ack_required: bool = True,
+        confirm: bool | None = None,
     ) -> None:
+        """Send one envelope and, by default, surface a target-specific error.
+
+        The hub has no positive acknowledgement for a send, so confirmation
+        waits up to ``send_confirm_timeout`` (``CM_SEND_CONFIRM_MS``, default
+        1 s) for an error frame naming this target.  A timeout means "no error
+        observed", not a guarantee of delivery.
+        """
+
         target = parse_target(to)
         frame = build_send(
             target=target,
@@ -529,7 +585,36 @@ class HubClient:
             expires_at=expires_at,
             ack_required=ack_required,
         )
-        await self._send_frame(frame)
+        if confirm is None:
+            confirm = self._send_confirm_timeout > 0
+        async with self._send_confirm_lock:
+            before = self._error_seq
+            await self._send_frame(frame)
+            if not confirm:
+                return
+            await self._await_send_error(target, before, self._send_confirm_timeout)
+
+    async def _await_send_error(
+        self, target: Mapping[str, Any], before: int, timeout: float
+    ) -> None:
+        if timeout <= 0:
+            return
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            self._error_event.clear()
+            if self._error_seq > before and self._last_error_frame is not None:
+                error = error_from_frame(self._last_error_frame)
+                if _error_applies_to(error, target):
+                    raise error
+                before = self._error_seq
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return
+            try:
+                await asyncio.wait_for(self._error_event.wait(), remaining)
+            except asyncio.TimeoutError:
+                return
 
     async def ack(
         self,

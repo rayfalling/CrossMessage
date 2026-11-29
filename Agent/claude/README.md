@@ -57,6 +57,7 @@ token is never written to logs or printed.
 | `CM_AGENT` | `claude-<sha256(cwd)[:8]>` | Address component. **Set this explicitly.** |
 | `CM_SPOOL_DIR` | `~/.crossmessage/spool/<machine>/<harness>/<agent>` | Exact spool directory shared by the MCP server and hooks. |
 | `CM_PUSH` | `auto` | Delivery mode: `auto` (push when the session's inbox socket is available, otherwise hooks), `socket` (push only), `hook` (hooks only), `off` (leave incoming messages pending). |
+| `CM_SEND_CONFIRM_MS` | `1000` | How long `cm_send`/`cm_send_file` wait for a target-specific hub error before reporting `sent`. `0` disables the wait. |
 
 The full agent address is `CM_MACHINE/CM_HARNESS/CM_AGENT`, for example
 `workstation-01/claude-code/claude-code-1`. Components are 1–64 characters and
@@ -160,11 +161,11 @@ interface, so the adapter treats a push as best effort.
 | Tool | Purpose |
 | --- | --- |
 | `cm_list_agents(filter="")` | JSON list from the presence cache. Filter is a case-insensitive substring over address/machine/harness/name. |
-| `cm_send(to, message, thread_id="", reply_to="", ack="true")` | Send text to a full `machine/harness/name`, `room:<name>`, or `broadcast`. Returns `sent`; the hub has no sender-side id. |
+| `cm_send(to, message, thread_id="", reply_to="", ack="true")` | Send text to a full `machine/harness/name`, `id:<uuid>` (stable agent id; also delivers while the peer is offline), `room:<name>`, or `broadcast`. Returns `sent` after the confirmation window; target errors are returned as errors. |
 | `cm_inbox(peek="true", limit="20")` | Read spooled messages as JSON. The default is read-only; pass `peek="false"` explicitly to mark them consumed (acked by the poller). |
 | `cm_ack(ids)` | Mark comma/whitespace-separated message ids consumed. |
 | `cm_room(action, name)` | `join`, `leave`, or `list`; returns online members. |
-| `cm_send_file(path, to)` | Upload, then send a `kind:"file"` envelope. Returns file id/size/sha256. |
+| `cm_send_file(path, to)` | Upload, then send a `kind:"file"` envelope. `to` accepts the same targets as `cm_send`. Returns file id/size/sha256. |
 | `cm_fetch_file(file_id, out, overwrite="false")` | Download by sha256 id, verify, save atomically. Refuses to overwrite an existing path unless `overwrite="true"`. Returns the absolute path. |
 | `cm_status(status)` | `idle` or `busy`; also persisted in the spool and resent after reconnect. |
 | `cm_whoami()` | Address, hub, protocol, spool directory, connection state, agent id. |
@@ -179,11 +180,23 @@ it is set, otherwise against the server's working directory (which the example
 `uv run --directory` launch points at `Agent/claude`). Prefer absolute paths if
 the harness does not set `CLAUDE_PROJECT_DIR`.
 
+### Offline targets
+
+A full `machine/harness/name` address resolves only to **online** agents. Use
+`id:<uuid>` — the stable, hub-assigned id returned by `cm_list_agents` and
+`cm_whoami` — to store a direct message while that agent is offline; the hub
+replays it when the agent reconnects. The id is globally unique, does not depend
+on the agent's name, and stays the same across reconnects. Read the id and the
+address together from `cm_list_agents`: the address carries `machine` for humans,
+the id is the stable routing key.
+
 Delivery semantics come from the hub: direct messages are at-least-once until
 acked, room messages advance a per-agent cursor on ack, and broadcast is
-online-only. Sequence numbers are not necessarily contiguous. A send has no
-synchronous routing confirmation, so an error frame from the hub (for example
-`not_joined`) may arrive after `cm_send` already returned `sent`.
+online-only. Sequence numbers are not necessarily contiguous. The hub has no
+positive send acknowledgement; `cm_send`/`cm_send_file` wait up to
+`CM_SEND_CONFIRM_MS` (default 1000 ms, `0` disables) for an error frame naming
+the target and return it as `error: <code>` instead of `sent`. A timeout means
+no error was observed, not a delivery guarantee.
 
 Room cursors advance to a sequence number, so **consume and ack room messages in
 `seq` order**. `cm_inbox(peek="false", limit=...)` can consume a subset, and `cm_ack` accepts

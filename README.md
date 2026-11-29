@@ -86,8 +86,9 @@ Environment (both adapters):
 | `CM_HARNESS` | Harness component; defaults to `claude-code` for Claude, `dsh` for DSH |
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
 | `CM_PUSH` | Claude only: `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off` |
+| `CM_SEND_CONFIRM_MS` | Claude only: how long a send waits for a target-specific hub error before reporting `sent` (default 1000 ms; `0` disables) |
 
-The agent's address is `machine/harness/name`. Peer targets must use the full address — see [Agent/README.md](Agent/README.md).
+The agent's address is `machine/harness/name`. Peer targets use the full address; the Claude adapter also accepts a stable `id:<uuid>` target, which also works while the peer is offline. See [Agent/README.md](Agent/README.md).
 
 ### Claude Code adapter (`Agent/claude/`)
 
@@ -117,6 +118,8 @@ The MCP entry carries the Hub settings in its `env` block; keep the token out of
 The hooks are configured for the `UserPromptSubmit` and `Stop` events and call the `crossmessage-hook` subcommands above. The hook process needs the same `CM_*` environment as the MCP server — in particular the same `CM_SPOOL_DIR`, which is how messages are handed to the session. Full instructions: [Agent/claude/README.md](Agent/claude/README.md).
 
 The MCP server also **pushes** incoming messages into the running Claude Code session through its per-session inbox socket (`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`, exported by Claude Code to child processes). With the default `CM_PUSH=auto`, an idle session starts a new turn as soon as a message arrives and no prompt is needed; the `UserPromptSubmit` hook remains the fallback when the socket is unavailable. See [Push delivery](Agent/claude/README.md#push-delivery) for the contract, version requirements, and inbound-policy caveats.
+
+`cm_send` also accepts `id:<uuid>` — the hub-assigned stable agent id — for delivery to an agent that is offline (the hub stores the message and replays it on reconnect), and it waits briefly (`CM_SEND_CONFIRM_MS`, default 1000 ms) for a target-specific hub error instead of reporting a false `sent`.
 
 ### DeepSeek Harness adapter (`Agent/dsh/`)
 

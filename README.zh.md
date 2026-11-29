@@ -86,8 +86,9 @@ curl http://<hub-host>:<port>/health
 | `CM_HARNESS` | 地址中的 harness 段；Claude 默认 `claude-code`，DSH 默认 `dsh` |
 | `CM_SPOOL_DIR` | 仅 Claude：可选的 spool 目录，默认 `~/.crossmessage/spool/<machine>/<harness>/<agent>`。MCP server 与 hooks 必须使用同一值（或同一 `CM_AGENT`）；相对路径按各自进程的 cwd 解释 |
 | `CM_PUSH` | 仅 Claude：`auto`（默认，有会话 inbox socket 时主动推送，否则走 hook）、`socket`、`hook` 或 `off` |
+| `CM_SEND_CONFIRM_MS` | 仅 Claude：发送后等待目标相关 Hub 错误的时间，超时后才报告 `sent`（默认 1000 ms；`0` 关闭等待） |
 
-代理地址为 `machine/harness/name`。向对端发送时必须使用完整地址——见 [Agent/README.md](Agent/README.md)。
+代理地址为 `machine/harness/name`。对端目标使用完整地址；Claude adapter 还接受稳定的 `id:<uuid>` 目标，对端离线时同样可用。见 [Agent/README.md](Agent/README.md)。
 
 ### Claude Code adapter（`Agent/claude/`）
 
@@ -117,6 +118,8 @@ MCP 条目在 `env` 块中携带 Hub 配置；token 通过环境变量展开，�
 Hooks 配置在 `UserPromptSubmit` 与 `Stop` 事件上，调用上面两个 `crossmessage-hook` 子命令。hook 进程需要与 MCP server 相同的 `CM_*` 环境，尤其是同一个 `CM_SPOOL_DIR`——消息正是经由该 spool 交给会话的。完整说明见 [Agent/claude/README.md](Agent/claude/README.md)。
 
 MCP server 也会**主动推送**：Claude Code 会把每个会话的 inbox socket 路径与 token（`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`）导出给子进程，适配器直接向该 socket 投递消息。默认 `CM_PUSH=auto` 下，空闲会话收到消息会立即开始新一轮对话，不需要用户输入 prompt；socket 不可用时回退到 `UserPromptSubmit` hook。契约、版本要求与入站策略限制见 [Push delivery](Agent/claude/README.md#push-delivery)。
+
+`cm_send` 还接受 `id:<uuid>`（Hub 分配的稳定 agent id），可在对端离线时投递（Hub 存储并在重连后补发）；发送后会短暂等待（`CM_SEND_CONFIRM_MS`，默认 1000 ms）目标相关的 Hub 错误，避免误报 `sent`。
 
 ### DeepSeek Harness adapter（`Agent/dsh/`）
 

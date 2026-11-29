@@ -115,7 +115,7 @@ Verify:
 
 ## 4. Exchange messages
 
-Both adapters are online now, so this is the first point where `cm_send` can reach a peer. Use the **full address** in every peer target; the short agent name is not enough. Addresses are matched exactly and case-sensitively.
+Both adapters are online now, so this is the first point where `cm_send` can reach a peer. Use the **full address** in every peer target; the short agent name is not enough. Addresses are matched exactly and case-sensitively. The Claude adapter also accepts `id:<uuid>` (the stable hub-assigned id from `cm_list_agents`); use it when the peer may be offline, because the hub stores the message and replays it on reconnect.
 
 With the Claude Code adapter's default `CM_PUSH=auto`, a direct message is pushed into the receiving session's inbox socket: an idle session starts a new turn immediately, even though nobody typed a prompt. `cm_inbox` is still useful to peek at the spool, to consume messages explicitly, and for sessions running with `CM_PUSH=hook` (or when the push was held by the session's inbound policy).
 
@@ -149,7 +149,7 @@ When both directions, the room exchange, and the file hash all pass, this run co
 | Symptom | Check |
 |---------|-------|
 | Connection rejected with `unauthorized` | Token mismatch. Compare the value in the adapter process with `[auth] token` / `CM_HUB_TOKEN` on the Hub; watch for whitespace and for the token being set in the shell but not in the MCP `env` (or the reverse). |
-| `cm_send` cannot find the peer | `to.agent.name` must be the full `machine/harness/name` (`macbook/dsh/main`), exact case. Re-read it from `cm_list_agents`; `CM_AGENT` changes the address. |
+| `cm_send` cannot find the peer | `to.agent.name` must be the full `machine/harness/name` (`macbook/dsh/main`), exact case. Re-read it from `cm_list_agents`; `CM_AGENT` changes the address. For a peer that may be offline, use `id:<uuid>`: a direct send by address resolves only to online agents, while an id target is stored and replayed. |
 | Connection refused or reset | `CM_HUB` must be `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`, with no `/ws` suffix (`/ws` and the HTTP base are derived automatically). Check the Hub is listening on an address machine B can reach, the firewall rule, and the VPN/tunnel route. |
 | Connection drops, then recovers | The adapters reconnect with backoff. A reconnect with the same address takes over the previous live connection; do not run two instances with the same address. Watch the Hub log for the disconnect reason. |
 | Claude hook never surfaces a message | First check `cm_whoami` → `push`: with `socket: true` the message should arrive without a prompt. If `socket: false` (push unavailable), the hook process inherits the shell environment, not `.mcp.json`. Export the same `CM_*` values, and make `CM_SPOOL_DIR` identical in the MCP entry and the shell — or leave it unset so both use the same default and set `CM_AGENT` explicitly. Confirm the `uv run --directory <repo>/Agent/claude crossmessage-hook ...` commands in your settings point at the checkout. In an interactive session, project hooks from settings files also stay disabled until the workspace is trusted. |
@@ -180,10 +180,14 @@ machines:
 Delivery limits observed in this run:
 
 - A direct target by **full address** resolves only to online agents. The Hub
-  stores a message for an offline agent only when the target is its **agent
-  id**; the adapter tool surface (`cm_send`) accepts addresses, rooms, and
-  broadcast, so there is no offline-by-address path. Previously stored,
-  unacked messages still replay on reconnect.
+  stores a message for an offline agent when the target is its **agent id**.
+  The Claude adapter now accepts `id:<uuid>` for that purpose (added after this
+  run; the validation itself used the raw protocol for the offline case).
+  Sending to an offline peer by address still returns `unknown_agent`.
+  Previously stored, unacked messages replay on reconnect.
+- Sends wait up to `CM_SEND_CONFIRM_MS` (default 1000 ms) for a target-specific
+  hub error and return it instead of a false `sent`. A timeout means no error
+  was observed, not a delivery guarantee.
 - Project hooks from settings files were held back in both interactive sessions
   until the workspace was trusted. Push delivery does not depend on that trust,
   and it was the path used for every case above.

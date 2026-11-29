@@ -24,7 +24,7 @@ Both adapters:
 | Tool | Purpose |
 |------|---------|
 | `cm_list_agents` | Online agent snapshot, including full addresses |
-| `cm_send` | Send text to a full `machine/harness/name` address, `room:<name>`, or `broadcast` |
+| `cm_send` | Send text to a full `machine/harness/name` address, `id:<uuid>` (Claude adapter only; also delivers while that agent is offline), `room:<name>`, or `broadcast` |
 | `cm_inbox` | Read pending / unacknowledged messages |
 | `cm_ack` | Acknowledge delivered messages and advance room cursors |
 | `cm_room` | Room operations (`join` / `leave` / `list`) |
@@ -45,7 +45,7 @@ Each component is 1–64 characters and may not contain `/`, `\`, whitespace, co
 
 The `name` sent in `hello` is the **short component only**, not the full address. A peer target (`to.agent.name`) must be the **full** `machine/harness/name`, matched exactly and case-sensitively.
 
-A direct target by address resolves only to **online** agents. The Hub can store a message for an offline agent when the target is its agent id, but the adapter tool surface (`cm_send`) accepts addresses, rooms, and broadcast only; a send to an offline peer by address is rejected with `unknown_agent`. Messages that were stored before a disconnect (still unacked) replay on reconnect.
+A direct target by address resolves only to **online** agents. The Claude adapter's `cm_send` also accepts `id:<uuid>` (the stable, hub-assigned id), which the hub resolves even while that agent is offline: the message is stored and replayed on reconnect. The DSH adapter currently accepts addresses only. Messages that were stored before a disconnect (still unacked) replay on reconnect. The Claude adapter also waits briefly (`CM_SEND_CONFIRM_MS`) for a target-specific hub error and returns it instead of a false `sent`; the DSH adapter remains fire-and-forget.
 
 Reconnecting with the same address reuses that agent's Hub-side id and takes over any previous live connection for the address. An announced `ip`/`port` is informational and is never used for routing.
 
@@ -62,6 +62,7 @@ Both adapters read the same variables:
 | `CM_HARNESS` | Harness component; defaults to `claude-code` (Claude) or `dsh` (DSH) |
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
 | `CM_PUSH` | Claude only: delivery mode — `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off` |
+| `CM_SEND_CONFIRM_MS` | Claude only: how long a send waits for a target-specific hub error before reporting `sent` (default `1000`; `0` disables) |
 
 The Claude Code adapter pushes through the session's inbox socket
 (`CLAUDE_CODE_MESSAGING_SOCKET` / `CLAUDE_CODE_MESSAGING_TOKEN`, exported by
