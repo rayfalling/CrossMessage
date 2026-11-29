@@ -8,8 +8,8 @@ use crossmessage_hub::Hub;
 use crossmessage_hub::config::Config;
 use crossmessage_hub::error::ErrorCode;
 use crossmessage_hub::protocol::{
-    AgentInfo, AgentStatus, AgentSummary, ClientFrame, Codec, Envelope, Hello, IncomingMessage,
-    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, RoomAck, ServerFrame, To,
+    AgentInfo, AgentStatus, AgentSummary, ClientFrame, Codec, Envelope, Hello, HostRegistration,
+    IncomingMessage, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, RoomAck, ServerFrame, To,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -234,6 +234,7 @@ pub async fn connect_to(
             protocol: PROTOCOL_VERSION,
             token: token.to_string(),
             credential: String::new(),
+            host: None,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
                 machine: machine.to_string(),
@@ -262,12 +263,31 @@ pub async fn connect_v2(
     agent_id: Option<Uuid>,
     codecs: &[&str],
 ) -> anyhow::Result<(Client, ServerFrame)> {
+    connect_v2_host(
+        hub, credential, machine, harness, name, agent_id, None, codecs,
+    )
+    .await
+}
+
+/// Connect as a v2 remote host, registering launch templates.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_v2_host(
+    hub: &TestHub,
+    credential: &str,
+    machine: &str,
+    harness: &str,
+    name: &str,
+    agent_id: Option<Uuid>,
+    host: Option<HostRegistration>,
+    codecs: &[&str],
+) -> anyhow::Result<(Client, ServerFrame)> {
     connect_hello(
         hub.addr,
         Hello {
             protocol: PROTOCOL_VERSION_V2,
             token: String::new(),
             credential: credential.to_string(),
+            host,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
                 machine: machine.to_string(),

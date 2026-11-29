@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod credentials;
 pub mod files;
+pub mod hosts;
 
 use std::sync::Arc;
 
@@ -26,6 +27,14 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/agents", get(agents))
         .route("/api/agents/{agent_id}/move", post(agents::move_agent))
         .route("/api/lookup", get(agents::lookup))
+        .route("/api/hosts", get(hosts::list_hosts))
+        .route("/api/hosts/{host_id}/launches", get(hosts::list_launches))
+        .route("/api/hosts/{host_id}/launches", post(hosts::launch))
+        .route(
+            "/api/hosts/{host_id}/launches/{launch_id}/stop",
+            post(hosts::stop),
+        )
+        .route("/api/agents/{agent_id}/wake", post(hosts::wake))
         .route("/api/authorize/{agent_id}", post(agents::authorize))
         .route(
             "/api/authorize/{agent_id}/revoke",

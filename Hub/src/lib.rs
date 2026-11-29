@@ -8,6 +8,7 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod files;
+pub mod host;
 pub mod http;
 pub mod net;
 pub mod protocol;
@@ -29,6 +30,7 @@ use uuid::Uuid;
 
 use crate::auth::CredentialRecord;
 use crate::config::Config;
+use crate::host::{HostConnection, LaunchRecord};
 use crate::registry::Registry;
 use crate::rooms::Rooms;
 use crate::store::{AgentRecord, Store};
@@ -45,6 +47,10 @@ pub struct AppState {
     pub identity_gate: tokio::sync::Mutex<()>,
     /// Global cap on concurrent WebSocket connections.
     pub connections: Arc<tokio::sync::Semaphore>,
+    /// Online remote-host daemons and their launch templates.
+    pub hosts: DashMap<Uuid, HostConnection>,
+    /// Launch records, keyed by launch id.
+    pub launches: DashMap<Uuid, LaunchRecord>,
     pub shutdown: CancellationToken,
     pub started_at: Instant,
 }
@@ -135,6 +141,8 @@ impl Hub {
             identities,
             identity_gate: tokio::sync::Mutex::new(()),
             connections: Arc::new(tokio::sync::Semaphore::new(max_connections)),
+            hosts: DashMap::new(),
+            launches: DashMap::new(),
             shutdown: CancellationToken::new(),
             started_at,
         });

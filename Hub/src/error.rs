@@ -25,6 +25,7 @@ pub enum ErrorCode {
     AgentOnline,
     AlreadyOnline,
     RequestIdReused,
+    HostOffline,
     Internal,
 }
 
@@ -49,6 +50,7 @@ impl ErrorCode {
             ErrorCode::AgentOnline => "agent_online",
             ErrorCode::AlreadyOnline => "already_online",
             ErrorCode::RequestIdReused => "request_id_reused",
+            ErrorCode::HostOffline => "host_offline",
             ErrorCode::Internal => "internal",
         }
     }
@@ -90,6 +92,8 @@ pub enum HubError {
     AgentOnline,
     #[error("agent is already online")]
     AlreadyOnline,
+    #[error("host is offline")]
+    HostOffline,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -118,6 +122,7 @@ impl HubError {
             HubError::NameTaken(_) => ErrorCode::NameTaken,
             HubError::AgentOnline => ErrorCode::AgentOnline,
             HubError::AlreadyOnline => ErrorCode::AlreadyOnline,
+            HubError::HostOffline => ErrorCode::HostOffline,
             HubError::Internal(_) => ErrorCode::Internal,
         }
     }
@@ -140,6 +145,7 @@ impl HubError {
             HubError::NotAuthorized => 403,
             HubError::CredentialExists => 409,
             HubError::NameTaken(_) | HubError::AgentOnline | HubError::AlreadyOnline => 409,
+            HubError::HostOffline => 409,
             HubError::TooLarge => 413,
             HubError::RateLimited => 503,
             HubError::UnknownAgent(_) | HubError::NotJoined(_) => 404,

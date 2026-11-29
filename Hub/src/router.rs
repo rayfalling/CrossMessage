@@ -431,6 +431,8 @@ mod tests {
             identities: DashMap::new(),
             identity_gate: tokio::sync::Mutex::new(()),
             connections: Arc::new(Semaphore::new(1)),
+            hosts: DashMap::new(),
+            launches: DashMap::new(),
             shutdown: CancellationToken::new(),
             started_at: Instant::now(),
         };

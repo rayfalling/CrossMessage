@@ -37,6 +37,7 @@ fn hello_v2(
         protocol: PROTOCOL_VERSION_V2,
         token: String::new(),
         credential: credential.to_string(),
+        host: None,
         codecs: vec!["json".to_string()],
         agent: agent(machine, harness, name, id),
     }))
@@ -88,6 +89,7 @@ async fn per_agent_rejects_protocol_one() -> anyhow::Result<()> {
         protocol: PROTOCOL_VERSION,
         token: hub.token.clone(),
         credential: String::new(),
+        host: None,
         codecs: vec!["json".to_string()],
         agent: agent("m1", "cc", "bob", None),
     }))?;
