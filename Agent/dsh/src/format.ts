@@ -33,6 +33,10 @@ const WINDOWS_RESERVED_NAME = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
 
 const ROOM_NAME_ALLOWED = /^[A-Za-z0-9._-]+$/;
 
+/** Hub-assigned agent id (UUID); normalized to lowercase when used as a target. */
+const AGENT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 /**
  * Replace characters forbidden in an address component with `-`, truncate to
  * 64 characters, and fall back to `fallback` when nothing usable remains.
@@ -109,9 +113,10 @@ export type TargetParseResult =
   | { ok: false; error: string };
 
 /**
- * Parse a tool target: a full `machine/harness/name` address, `room:<name>`,
- * or `broadcast`. Short agent names are rejected by the protocol, so they are
- * rejected here with an actionable message.
+ * Parse a tool target: a full `machine/harness/name` address, `id:<uuid>` (the
+ * stable hub-assigned agent id, which also routes while the agent is offline),
+ * `room:<name>`, or `broadcast`. Short agent names are rejected by the protocol,
+ * so they are rejected here with an actionable message.
  */
 export function parseTarget(raw: string): TargetParseResult {
   if (typeof raw !== "string") return { ok: false, error: "target must be a string" };
@@ -127,6 +132,19 @@ export function parseTarget(raw: string): TargetParseResult {
     const error = roomNameError(name);
     if (error) return { ok: false, error };
     return { ok: true, target: { kind: "room", name } };
+  }
+
+  if (/^id:/i.test(value)) {
+    const id = value.slice("id:".length).trim().toLowerCase();
+    if (!AGENT_ID_RE.test(id)) {
+      return {
+        ok: false,
+        error:
+          `"${value}" is not a valid agent id: use id:<uuid> with the stable id ` +
+          "from cm_list_agents",
+      };
+    }
+    return { ok: true, target: { kind: "agent", id } };
   }
 
   if (value.length > MAX_ADDRESS_CHARS) {

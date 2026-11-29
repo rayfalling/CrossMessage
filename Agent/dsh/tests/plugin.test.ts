@@ -53,6 +53,7 @@ class FakeClient implements HubClientLike {
   closed = false;
   reconnectCalls = 0;
   sendErrorCode: string | null = null;
+  sendErrorMessage: string | null = null;
 
   private readonly options: HubClientOptions;
 
@@ -102,7 +103,11 @@ class FakeClient implements HubClientLike {
     this.sent.push(input);
     if (this.sendErrorCode) {
       this.options.onError?.(
-        new HubError(this.sendErrorCode, "simulated routing error"),
+        new HubError(
+          this.sendErrorCode,
+          this.sendErrorMessage ??
+            `simulated routing error for ${JSON.stringify(input.to)}`,
+        ),
       );
     }
   }
@@ -193,6 +198,7 @@ const TEST_CONFIG = {
   machine: "testhost",
   harness: "dsh",
   agentName: "tester",
+  sendConfirmMs: 50,
 };
 
 const agent: DshAgent = {
@@ -611,6 +617,28 @@ test("tools operate on the session state and return strings", async () => {
   );
   assert.match(badTarget, /^CrossMessage error: .*full address/i);
 
+  const sentById = await toolNamed(tools, "cm_send").execute(
+    {
+      to: "id:0192f3a4-1111-7abc-8def-0123456789ab",
+      message: "hello id",
+    },
+    exec,
+  );
+  assert.match(
+    sentById,
+    /Sent text message to agent 0192f3a4-1111-7abc-8def-0123456789ab/,
+  );
+  assert.deepEqual(client.sent.at(-1)?.to, {
+    kind: "agent",
+    id: "0192f3a4-1111-7abc-8def-0123456789ab",
+  });
+
+  const badIdTarget = await toolNamed(tools, "cm_send").execute(
+    { to: "id:not-a-uuid", message: "x" },
+    exec,
+  );
+  assert.match(badIdTarget, /^CrossMessage error: .*agent id/i);
+
   const room = await toolNamed(tools, "cm_room").execute(
     { action: "join", name: "build" },
     exec,
@@ -677,6 +705,29 @@ test("cm_send reports hub routing errors but otherwise marks delivery unconfirme
     { agent },
   );
   assert.match(failed, /^CrossMessage error: unknown_agent/);
+
+  // An error that names a different target must not fail this send.
+  client.sendErrorMessage = "unknown agent: someone-else/dsh/other";
+  const unrelated = await send.execute(
+    {
+      to: "id:0192f3a4-1111-7abc-8def-0123456789ab",
+      message: "hi id",
+    },
+    { agent },
+  );
+  assert.match(unrelated, /Delivery unconfirmed/);
+  assert.match(unrelated, /Last hub error: unknown_agent/);
+
+  // The same id in the hub error is attributed to this send.
+  client.sendErrorMessage = null;
+  const failedById = await send.execute(
+    {
+      to: "id:0192f3a4-1111-7abc-8def-0123456789ab",
+      message: "hi id again",
+    },
+    { agent },
+  );
+  assert.match(failedById, /^CrossMessage error: unknown_agent/);
 });
 
 test("cm_inbox peeks by default and consumes when peek=false", async () => {
@@ -1084,5 +1135,22 @@ test("configFromEnv disables the plugin without hub or token", () => {
   assert.equal(
     configFromEnv({ CM_HUB: "ws://hub" } as NodeJS.ProcessEnv),
     null,
+  );
+});
+
+test("configFromEnv reads CM_SEND_CONFIRM_MS with a 1000 ms default", () => {
+  const base = { CM_HUB: "ws://hub", CM_TOKEN: "token" } as NodeJS.ProcessEnv;
+  assert.equal(configFromEnv(base)?.sendConfirmMs, 1000);
+  assert.equal(
+    configFromEnv({ ...base, CM_SEND_CONFIRM_MS: "2500" })?.sendConfirmMs,
+    2500,
+  );
+  assert.equal(
+    configFromEnv({ ...base, CM_SEND_CONFIRM_MS: "0" })?.sendConfirmMs,
+    0,
+  );
+  assert.equal(
+    configFromEnv({ ...base, CM_SEND_CONFIRM_MS: "not-a-number" })?.sendConfirmMs,
+    1000,
   );
 });

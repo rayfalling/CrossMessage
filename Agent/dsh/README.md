@@ -43,6 +43,7 @@ found the integration suite is skipped.
 | `CM_MACHINE` | no | `machine` address component. Defaults to `os.hostname()`. |
 | `CM_AGENT` | recommended | `name` address component. Defaults to `dsh-<first 8 hex chars of sha256(session id)>`. |
 | `CM_HARNESS` | no | `harness` address component. Defaults to `dsh`. |
+| `CM_SEND_CONFIRM_MS` | no | How long `cm_send`/`cm_send_file` wait for a target-specific hub error before reporting delivery as unconfirmed. Default `1000`; `0` disables the wait. |
 
 All components are sanitized to the protocol rules: 1–64 characters, no `/`,
 `\`, whitespace, control (`Cc`), or format (`Cf`) characters, and not `.` or
@@ -50,6 +51,10 @@ All components are sanitized to the protocol rules: 1–64 characters, no `/`,
 
 The resulting address is `machine/harness/name`. Peers address this agent by
 that **full address**; the short `name` is rejected by the hub for routing.
+The hub also assigns a stable agent id (UUID), returned by `cm_list_agents` and
+`cm_whoami`. Use `id:<uuid>` in `cm_send`/`cm_send_file` to target an agent that
+may be offline: the hub stores the message and replays it when that agent
+reconnects. Address targets resolve only to online agents.
 
 ## Install into DSH
 
@@ -113,10 +118,13 @@ Delivery details:
   buffered until `cm_inbox` reads them. `cm_inbox` output itself is capped at
   64 KiB per call with an explicit truncation marker; a 20 KiB message is
   returned in full.
-- `cm_send` and `cm_send_file` wait 300 ms for a hub routing error
-  (`unknown_agent`, `not_joined`). There is **no sender-side delivery ack** in
-  v1, so a successful send is reported as “delivery unconfirmed” (with the last
-  hub error, if any).
+- `cm_send` and `cm_send_file` wait up to `CM_SEND_CONFIRM_MS` (default
+  1000 ms; `0` disables) for a hub routing error that names the target
+  (`unknown_agent`, `not_joined`). Errors that name a different target do not
+  fail the send. There is **no sender-side delivery ack** in v1, so a
+  successful send is reported as “delivery unconfirmed” (with the last hub
+  error, if any). Both tools accept `id:<uuid>` targets, which also work while
+  the recipient is offline.
 - Reconnect uses exponential backoff from 1 s to 30 s with additive jitter and
   re-sends `hello` with the same address, which reuses the hub-side agent id.
   Application heartbeat is a `ping` every 15 s; 45 s without any `pong` forces
@@ -137,12 +145,12 @@ Every tool returns a string; failures are returned as readable
 
 | Tool | Parameters | Purpose |
 |------|------------|---------|
-| `cm_list_agents` | `filter?` | Online agents from `GET /api/agents`, with full addresses. |
-| `cm_send` | `to`, `message`, `thread_id?`, `reply_to?`, `ack?` | Send a text message to `machine/harness/name`, `room:<name>`, or `broadcast`. `ack` defaults to `"true"`. The result is marked *delivery unconfirmed*; asynchronous `unknown_agent`/`not_joined` errors are reported as tool errors. |
+| `cm_list_agents` | `filter?` | Online agents from `GET /api/agents`, with full addresses and stable ids. |
+| `cm_send` | `to`, `message`, `thread_id?`, `reply_to?`, `ack?` | Send a text message to `machine/harness/name`, `id:<uuid>` (also delivers while offline), `room:<name>`, or `broadcast`. `ack` defaults to `"true"`. The result is marked *delivery unconfirmed*; asynchronous `unknown_agent`/`not_joined` errors are reported as tool errors. |
 | `cm_inbox` | `peek?`, `limit?` | Show buffered messages. `peek` defaults to `"true"` (read without ack); `peek="false"` acknowledges and consumes only the shown messages. `limit` is 1–100 (default 20). Output is capped at 64 KiB per call with a marker; a message that cannot be displayed in full is not acknowledged. |
 | `cm_ack` | `ids` | Acknowledge comma/whitespace-separated envelope ids; room messages also advance their room cursors. |
 | `cm_room` | `action`, `name` | `join`, `leave`, or `list`. Joining starts at the room's current sequence. |
-| `cm_send_file` | `path`, `to` | Upload a local file (raw HTTP body) and send a `kind: "file"` envelope containing `file_id`, name, size, and sha256. Relative paths resolve against the session cwd. Delivery is unconfirmed, like `cm_send`. |
+| `cm_send_file` | `path`, `to` | Upload a local file (raw HTTP body) and send a `kind: "file"` envelope containing `file_id`, name, size, and sha256. `to` accepts the same targets as `cm_send`, including `id:<uuid>`. Relative paths resolve against the session cwd. Delivery is unconfirmed, like `cm_send`. |
 | `cm_fetch_file` | `file_id`, `out`, `overwrite?` | Download by content hash, verify sha256, validate `Content-Length`, and write atomically. Relative `out` resolves against the session cwd; an existing file is refused unless `overwrite="true"`. |
 | `cm_status` | `status` | Report `"idle"` or `"busy"` to the hub so presence snapshots reflect it. |
 | `cm_whoami` | — | Address, agent id, hub URL, connection state, session id, cwd, buffer size, last error. Never returns the token. |

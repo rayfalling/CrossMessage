@@ -86,9 +86,9 @@ Environment (both adapters):
 | `CM_HARNESS` | Harness component; defaults to `claude-code` for Claude, `dsh` for DSH |
 | `CM_SPOOL_DIR` | Claude only: optional spool directory, defaulting to `~/.crossmessage/spool/<machine>/<harness>/<agent>`. The MCP server and hooks must use the same value (or the same `CM_AGENT`); a relative path is interpreted against each process's cwd |
 | `CM_PUSH` | Claude only: `auto` (default; push through the session inbox socket when available, otherwise use the hook), `socket`, `hook`, or `off` |
-| `CM_SEND_CONFIRM_MS` | Claude only: how long a send waits for a target-specific hub error before reporting `sent` (default 1000 ms; `0` disables) |
+| `CM_SEND_CONFIRM_MS` | Both adapters: how long a send waits for a target-specific hub error before reporting `sent`/unconfirmed (default 1000 ms; `0` disables) |
 
-The agent's address is `machine/harness/name`. Peer targets use the full address; the Claude adapter also accepts a stable `id:<uuid>` target, which also works while the peer is offline. See [Agent/README.md](Agent/README.md).
+The agent's address is `machine/harness/name`. Peer targets use the full address; both adapters also accept a stable `id:<uuid>` target, which also works while the peer is offline. See [Agent/README.md](Agent/README.md).
 
 ### Claude Code adapter (`Agent/claude/`)
 

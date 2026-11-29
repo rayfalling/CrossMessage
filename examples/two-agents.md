@@ -115,7 +115,7 @@ Verify:
 
 ## 4. Exchange messages
 
-Both adapters are online now, so this is the first point where `cm_send` can reach a peer. Use the **full address** in every peer target; the short agent name is not enough. Addresses are matched exactly and case-sensitively. The Claude adapter also accepts `id:<uuid>` (the stable hub-assigned id from `cm_list_agents`); use it when the peer may be offline, because the hub stores the message and replays it on reconnect.
+Both adapters are online now, so this is the first point where `cm_send` can reach a peer. Use the **full address** in every peer target; the short agent name is not enough. Addresses are matched exactly and case-sensitively. Both adapters also accept `id:<uuid>` (the stable hub-assigned id from `cm_list_agents`); use it when the peer may be offline, because the hub stores the message and replays it on reconnect.
 
 With the Claude Code adapter's default `CM_PUSH=auto`, a direct message is pushed into the receiving session's inbox socket: an idle session starts a new turn immediately, even though nobody typed a prompt. `cm_inbox` is still useful to peek at the spool, to consume messages explicitly, and for sessions running with `CM_PUSH=hook` (or when the push was held by the session's inbound policy).
 
@@ -181,10 +181,10 @@ Delivery limits observed in this run:
 
 - A direct target by **full address** resolves only to online agents. The Hub
   stores a message for an offline agent when the target is its **agent id**.
-  The Claude adapter now accepts `id:<uuid>` for that purpose (added after this
-  run; the validation itself used the raw protocol for the offline case).
-  Sending to an offline peer by address still returns `unknown_agent`.
-  Previously stored, unacked messages replay on reconnect.
+  Both adapters now accept `id:<uuid>` for that purpose (added after this run;
+  the validation itself used the raw protocol for the offline case). Sending to
+  an offline peer by address still returns `unknown_agent`. Previously stored,
+  unacked messages replay on reconnect.
 - Sends wait up to `CM_SEND_CONFIRM_MS` (default 1000 ms) for a target-specific
   hub error and return it instead of a false `sent`. A timeout means no error
   was observed, not a delivery guarantee.

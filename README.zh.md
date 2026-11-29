@@ -86,9 +86,9 @@ curl http://<hub-host>:<port>/health
 | `CM_HARNESS` | 地址中的 harness 段；Claude 默认 `claude-code`，DSH 默认 `dsh` |
 | `CM_SPOOL_DIR` | 仅 Claude：可选的 spool 目录，默认 `~/.crossmessage/spool/<machine>/<harness>/<agent>`。MCP server 与 hooks 必须使用同一值（或同一 `CM_AGENT`）；相对路径按各自进程的 cwd 解释 |
 | `CM_PUSH` | 仅 Claude：`auto`（默认，有会话 inbox socket 时主动推送，否则走 hook）、`socket`、`hook` 或 `off` |
-| `CM_SEND_CONFIRM_MS` | 仅 Claude：发送后等待目标相关 Hub 错误的时间，超时后才报告 `sent`（默认 1000 ms；`0` 关闭等待） |
+| `CM_SEND_CONFIRM_MS` | 两个 adapter 通用：发送后等待目标相关 Hub 错误的时间，超时后才报告 `sent`/未确认（默认 1000 ms；`0` 关闭等待） |
 
-代理地址为 `machine/harness/name`。对端目标使用完整地址；Claude adapter 还接受稳定的 `id:<uuid>` 目标，对端离线时同样可用。见 [Agent/README.md](Agent/README.md)。
+代理地址为 `machine/harness/name`。对端目标使用完整地址；两个 adapter 都接受稳定的 `id:<uuid>` 目标，对端离线时同样可用。见 [Agent/README.md](Agent/README.md)。
 
 ### Claude Code adapter（`Agent/claude/`）
 

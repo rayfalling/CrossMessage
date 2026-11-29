@@ -56,6 +56,25 @@ test("parseTarget accepts room targets and broadcast", () => {
   if (broadcast.ok) assert.deepEqual(broadcast.target, { kind: "broadcast" });
 });
 
+test("parseTarget accepts a stable agent id", () => {
+  const id = "0192f3a4-1111-7abc-8def-0123456789ab";
+  const result = parseTarget(`id:${id}`);
+  assert.equal(result.ok, true);
+  if (result.ok) assert.deepEqual(result.target, { kind: "agent", id });
+
+  const upper = parseTarget(`ID:${id.toUpperCase()}`);
+  assert.equal(upper.ok, true);
+  if (upper.ok) assert.deepEqual(upper.target, { kind: "agent", id });
+});
+
+test("parseTarget rejects malformed agent ids", () => {
+  for (const target of ["id:", "id:not-a-uuid", "id:../../etc/passwd", "id:  "]) {
+    const result = parseTarget(target);
+    assert.equal(result.ok, false, target);
+    if (!result.ok) assert.match(result.error, /agent id/i);
+  }
+});
+
 test("parseTarget rejects short names because the protocol does", () => {
   const result = parseTarget("builder");
   assert.equal(result.ok, false);

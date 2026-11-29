@@ -51,7 +51,12 @@ export interface PluginConfig {
   harness: string;
   /** Short `name` component (`CM_AGENT`), when configured. */
   agentName?: string;
+  /** How long a send waits for a target-specific hub error (ms). */
+  sendConfirmMs?: number;
 }
+
+/** Default send-confirmation window, matching the Claude adapter. */
+export const DEFAULT_SEND_CONFIRM_MS = 1000;
 
 export interface DshPluginOptions {
   /** Explicit config; `undefined` reads the environment, `null` disables. */
@@ -131,7 +136,14 @@ export function configFromEnv(env: NodeJS.ProcessEnv = process.env): PluginConfi
   const machine = sanitizeComponent(env.CM_MACHINE || hostname(), "machine");
   const harness = sanitizeComponent(env.CM_HARNESS || "dsh", "dsh");
   const agentRaw = typeof env.CM_AGENT === "string" ? env.CM_AGENT.trim() : "";
-  const config: PluginConfig = { hub, token, machine, harness };
+  const confirmRaw =
+    typeof env.CM_SEND_CONFIRM_MS === "string" ? env.CM_SEND_CONFIRM_MS.trim() : "";
+  let sendConfirmMs = DEFAULT_SEND_CONFIRM_MS;
+  if (confirmRaw.length > 0) {
+    const parsed = Number(confirmRaw);
+    if (Number.isFinite(parsed) && parsed >= 0) sendConfirmMs = parsed;
+  }
+  const config: PluginConfig = { hub, token, machine, harness, sendConfirmMs };
   if (agentRaw.length > 0) config.agentName = sanitizeComponent(agentRaw, "agent");
   return config;
 }

@@ -56,8 +56,10 @@ const MAX_TOOL_OUTPUT_BYTES = 64 * 1024;
 const MAX_CURSOR_SUMMARY_BYTES = 2 * 1024;
 /** Room names in the cursor suffix are shortened to this many characters. */
 const MAX_ROOM_NAME_DISPLAY = 48;
-/** How long to wait for an asynchronous hub routing error after a send. */
-const SEND_CONFIRM_WINDOW_MS = 300;
+/** Default window; `CM_SEND_CONFIRM_MS` overrides it (parity with Claude). */
+const DEFAULT_SEND_CONFIRM_MS = 1000;
+/** Polling granularity while waiting for a matching hub error. */
+const SEND_CONFIRM_POLL_MS = 50;
 
 type ToolArgs = Record<string, string | undefined>;
 type ToolProperties = Record<string, { type: "string"; description: string }>;
@@ -282,23 +284,51 @@ function cursorSummary(rooms: RoomCursor[]): string {
 }
 
 /**
- * The v1 protocol has no sender-side delivery ack. Wait briefly for a hub
- * routing error (`unknown_agent`/`not_joined`) and otherwise label the send as
- * unconfirmed, including any pre-existing hub error for context.
+ * Match an asynchronous hub error to the target of a send. Error frames carry
+ * no correlation id, so an error that names something else must not fail an
+ * unrelated send.
+ */
+function errorMatchesTarget(error: string, target: Target): boolean {
+  switch (target.kind) {
+    case "agent": {
+      const ident = target.id ?? target.name;
+      return typeof ident === "string" && ident.length > 0 && error.includes(ident);
+    }
+    case "room":
+      return error.includes(target.name);
+    case "broadcast":
+      return false;
+  }
+}
+
+/**
+ * The v1 protocol has no sender-side delivery ack. Wait up to
+ * `CM_SEND_CONFIRM_MS` (default 1000 ms, 0 disables) for a hub routing error
+ * naming this target (`unknown_agent`/`not_joined`) and otherwise label the
+ * send as unconfirmed, including any last hub error for context.
  */
 async function confirmDelivery(
+  runtime: ToolRuntimeContext,
   state: AgentState,
+  target: Target,
   previousLastError: string | null,
 ): Promise<{ error: string | null; note: string }> {
-  await delay(SEND_CONFIRM_WINDOW_MS);
-  const current = state.lastError;
-  if (
-    current !== null &&
-    current !== previousLastError &&
-    /(?:unknown_agent|not_joined)/.test(current)
-  ) {
-    return { error: current, note: "" };
+  const windowMs = runtime.config?.sendConfirmMs ?? DEFAULT_SEND_CONFIRM_MS;
+  const deadline = Date.now() + windowMs;
+  while (true) {
+    const current = state.lastError;
+    if (
+      current !== null &&
+      current !== previousLastError &&
+      errorMatchesTarget(current, target)
+    ) {
+      return { error: current, note: "" };
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await delay(Math.min(SEND_CONFIRM_POLL_MS, remaining));
   }
+  const current = state.lastError;
   const note =
     " Delivery unconfirmed: the protocol has no sender-side acknowledgement." +
     (current ? ` Last hub error: ${current}.` : "");
@@ -385,7 +415,9 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
     type: "string" as const,
     description:
       "Full recipient address machine/harness/name (case-sensitive; short names are " +
-      'rejected), room:<name> for a joined room, or broadcast for online agents only.',
+      "rejected), id:<uuid> for the stable agent id (also stores the message while " +
+      "that agent is offline), room:<name> for a joined room, or broadcast for online " +
+      "agents only.",
   };
 
   const specs: DshToolSpec[] = [];
@@ -393,8 +425,9 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
   specs.push(
     defineTool(
       "cm_list_agents",
-      "List online CrossMessage agents and their full addresses. Use the full " +
-        "machine/harness/name address when sending; short names are not accepted.",
+      "List online CrossMessage agents and their full addresses and stable ids. " +
+        "Use the full machine/harness/name address when sending, or id:<uuid> for " +
+        "the stable id; short names are not accepted.",
       {
         filter: {
           type: "string",
@@ -424,9 +457,10 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
   specs.push(
     defineTool(
       "cm_send",
-      "Send a text message to one agent, a joined room, or every online agent " +
-        "(broadcast). Direct messages are stored until the recipient acknowledges them. " +
-        "The hub assigns the message id; the sender does not receive a copy.",
+      "Send a text message to one agent (full address or id:<uuid>), a joined room, " +
+        "or every online agent (broadcast). Direct messages are stored until the " +
+        "recipient acknowledges them. The hub assigns the message id; the sender " +
+        "does not receive a copy.",
       {
         to: targetParam,
         message: { type: "string", description: "Text body to send." },
@@ -465,7 +499,12 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           ack_required: ackRequired,
         });
 
-        const confirmation = await confirmDelivery(state, previousError);
+        const confirmation = await confirmDelivery(
+          runtime,
+          state,
+          parsed.target,
+          previousError,
+        );
         if (confirmation.error) throw new Error(confirmation.error);
 
         let note = "";
@@ -652,8 +691,8 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
     defineTool(
       "cm_send_file",
       "Upload a local file to the CrossMessage hub, then send a file envelope to a " +
-        "peer or room. The hub returns the content sha256 as file_id; recipients fetch " +
-        "the bytes over HTTP and verify the digest.",
+        "peer (full address or id:<uuid>) or room. The hub returns the content sha256 " +
+        "as file_id; recipients fetch the bytes over HTTP and verify the digest.",
       {
         path: {
           type: "string",
@@ -685,7 +724,12 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           ack_required: true,
         });
 
-        const confirmation = await confirmDelivery(state, previousError);
+        const confirmation = await confirmDelivery(
+          runtime,
+          state,
+          parsed.target,
+          previousError,
+        );
         if (confirmation.error) throw new Error(confirmation.error);
 
         return (
