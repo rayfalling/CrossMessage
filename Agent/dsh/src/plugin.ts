@@ -140,10 +140,14 @@ function sendTelemetry(
   token: string,
   kind: string,
   data: Record<string, unknown>,
+  identity?: { agentId?: string | null; address?: string | null },
 ): void {
-  const body = JSON.stringify({
+  const payload: Record<string, unknown> = {
     events: [{ kind, source: "dsh", ts: Date.now(), data }],
-  });
+  };
+  if (identity?.agentId) payload.agent_id = identity.agentId;
+  if (identity?.address) payload.address = identity.address;
+  const body = JSON.stringify(payload);
   fetch(`${hub}/api/agents/telemetry`, {
     method: "POST",
     headers: {
@@ -767,10 +771,16 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     const sessionId = sessionIdOf(context);
     const state = sessionId ? states.get(sessionId) : undefined;
     if (state?.client.ready && config) {
-      sendTelemetry(config.hub, config.token, "turn.started", {
-        session: sessionId,
-        address: state.address,
-      });
+      sendTelemetry(
+        config.hub,
+        config.token,
+        "turn.started",
+        {
+          session: sessionId,
+          address: state.address,
+        },
+        { agentId: state.client.agentId, address: state.address },
+      );
     }
     const decision = await next();
     // The wake has been claimed by this step; a later message may wake again.
@@ -862,10 +872,16 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     state.status = "idle";
     state.wakePending = false;
     if (state.client.ready && config) {
-      sendTelemetry(config.hub, config.token, "turn.completed", {
-        session: sessionId,
-        address: state.address,
-      });
+      sendTelemetry(
+        config.hub,
+        config.token,
+        "turn.completed",
+        {
+          session: sessionId,
+          address: state.address,
+        },
+        { agentId: state.client.agentId, address: state.address },
+      );
     }
     try {
       if (state.client.ready) state.client.status("idle");

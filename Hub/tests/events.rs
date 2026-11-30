@@ -234,3 +234,163 @@ async fn ui_console_served_at_slash_ui() {
         .unwrap_or("");
     assert!(ct.contains("text/html"));
 }
+
+#[tokio::test]
+async fn ui_modular_assets_served_with_correct_mime_and_404_unknown() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    for (path, expected_mime) in [
+        ("/ui/styles.css", "text/css"),
+        ("/ui/js/main.js", "application/javascript"),
+        ("/ui/js/store.js", "application/javascript"),
+        ("/ui/js/views/tabs/messages.js", "application/javascript"),
+        ("/ui/js/views/tabs/conversation.js", "application/javascript"),
+        ("/ui/js/views/tabs/tools.js", "application/javascript"),
+    ] {
+        let res = client.get(hub.url(path)).send().await.unwrap();
+        assert_eq!(res.status(), 200, "asset {path} should return 200");
+        let ct = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains(expected_mime), "asset {path} ct={ct}");
+        assert!(res.headers().contains_key("content-security-policy"));
+    }
+
+    let missing = client.get(hub.url("/ui/js/does-not-exist.js")).send().await.unwrap();
+    assert_eq!(missing.status(), 404);
+}
+
+#[tokio::test]
+async fn telemetry_accepts_address_and_clear_purges_memory() {
+    let hub = TestHub::start().await;
+    let (agent, _welcome) = common::connect(&hub, "devbox", "claude-code", "alpha", &["json"])
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    let res = client
+        .post(hub.url("/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({
+            "address": agent.address,
+            "events": [
+                {"kind": "turn.started", "data": {"turn": 1, "prompt": "hi"}},
+                {"kind": "tool.started", "data": {"tool": "Read", "call_id": "c1", "args": "{}"}},
+                {"kind": "tool.completed", "data": {"tool": "Read", "call_id": "c1", "ok": true, "result": "ok"}}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert_eq!(body["count"], 3);
+
+    // Snapshot reflects event counts and online status.
+    let snap: serde_json::Value = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let found = snap["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == agent.id.to_string())
+        .expect("agent in snapshot");
+    assert_eq!(found["online"], true);
+    assert!(found["event_count"].as_u64().unwrap() >= 4); // agent.connected + 3 telemetry
+
+    // DELETE clears both redb and in-memory ring buffer.
+    let del = client
+        .delete(hub.url(&format!("/api/agents/{}/events", agent.id)))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), 200);
+
+    let snap_after: serde_json::Value = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let found_after = snap_after["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == agent.id.to_string())
+        .expect("agent in snapshot after clear");
+    assert_eq!(found_after["event_count"], 0);
+}
+
+#[tokio::test]
+async fn direct_message_emits_sent_and_received_events() {
+    let hub = TestHub::start().await;
+    let (mut alice, _) = common::connect(&hub, "m1", "claude-code", "alice", &["json"])
+        .await
+        .unwrap();
+    let (bob, _) = common::connect(&hub, "m1", "claude-code", "bob", &["json"])
+        .await
+        .unwrap();
+
+    alice
+        .send_text_to(bob.id, "hello bob from alice")
+        .await
+        .unwrap();
+
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+
+    // Read SSE stream for bob and verify message.received arrives with full text.
+    let client = reqwest::Client::new();
+    let sse_url = hub.url(&format!("/api/agents/{}/events?after=0&token={TOKEN}", bob.id));
+    let mut resp = client.get(&sse_url).send().await.unwrap();
+    let mut collected = String::new();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), resp.chunk()).await
+        {
+            collected.push_str(&String::from_utf8_lossy(&chunk));
+            if collected.contains("message.received") && collected.contains("hello bob from alice") {
+                break;
+            }
+        }
+    }
+    assert!(
+        collected.contains("message.received") && collected.contains("hello bob from alice"),
+        "expected message.received in SSE, got: {collected}"
+    );
+
+    // Verify alice also got message.sent.
+    let sse_alice = hub.url(&format!("/api/agents/{}/events?after=0&token={TOKEN}", alice.id));
+    let mut resp_a = client.get(&sse_alice).send().await.unwrap();
+    let mut collected_a = String::new();
+    let deadline_a = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline_a {
+        if let Ok(Ok(Some(chunk))) =
+            tokio::time::timeout(std::time::Duration::from_millis(300), resp_a.chunk()).await
+        {
+            collected_a.push_str(&String::from_utf8_lossy(&chunk));
+            if collected_a.contains("message.sent") && collected_a.contains("hello bob from alice") {
+                break;
+            }
+        }
+    }
+    assert!(
+        collected_a.contains("message.sent") && collected_a.contains("hello bob from alice"),
+        "expected message.sent in SSE, got: {collected_a}"
+    );
+}
+

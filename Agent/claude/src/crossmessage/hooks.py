@@ -29,6 +29,7 @@ from .protocol import (
     identity_from_env,
 )
 from .spool import Spool, default_spool_dir
+from .telemetry import hub_http_url
 
 MAX_HOOK_MESSAGES = 20
 MAX_HOOK_CONTEXT_BYTES = 8192
@@ -62,6 +63,12 @@ def _normalize_event(name: str) -> str:
         return "pretooluse"
     if compact == "posttooluse":
         return "posttooluse"
+    if compact == "posttoolusefailure":
+        return "posttoolusefailure"
+    if compact == "subagentstart":
+        return "subagentstart"
+    if compact == "subagentstop":
+        return "subagentstop"
     return ""
 
 
@@ -149,14 +156,84 @@ def _handle_prompt(data: Mapping[str, Any]) -> None:
         })
 
 
+def _extract_last_assistant_turn(transcript_path: str) -> tuple[str | None, dict[str, Any] | None]:
+    """Read tail of a Claude Code JSONL transcript to extract last assistant reply and usage."""
+    if not transcript_path:
+        return None, None
+    try:
+        size = os.path.getsize(transcript_path)
+        read_bytes = min(size, 256 * 1024)
+        with open(transcript_path, "rb") as fh:
+            if size > read_bytes:
+                fh.seek(size - read_bytes)
+            raw = fh.read().decode("utf-8", "ignore")
+    except OSError:
+        return None, None
+
+    lines = raw.splitlines()
+    for line in reversed(lines):
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except (json.JSONDecodeError, TypeError):
+            continue
+        if not isinstance(obj, dict) or obj.get("type") != "assistant":
+            continue
+        msg = obj.get("message") if isinstance(obj.get("message"), dict) else obj
+        role = msg.get("role") or obj.get("type")
+        if role != "assistant":
+            continue
+
+        # Extract text blocks
+        reply: str | None = None
+        content = msg.get("content")
+        if isinstance(content, str) and content.strip():
+            reply = content[:16384]
+        elif isinstance(content, list):
+            parts = [
+                blk.get("text", "")
+                for blk in content
+                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str)
+            ]
+            joined = "\n".join(p for p in parts if p).strip()
+            if joined:
+                reply = joined[:16384]
+
+        # Extract token usage
+        usage_raw = msg.get("usage") if isinstance(msg.get("usage"), dict) else None
+        usage_out: dict[str, Any] | None = None
+        if usage_raw:
+            usage_out = {
+                "model": msg.get("model") or obj.get("model"),
+                "input_tokens": usage_raw.get("input_tokens", 0),
+                "output_tokens": usage_raw.get("output_tokens", 0),
+                "cache_read_tokens": usage_raw.get("cache_read_input_tokens", usage_raw.get("cache_read_tokens", 0)),
+                "cache_write_tokens": usage_raw.get("cache_creation_input_tokens", usage_raw.get("cache_write_tokens", 0)),
+            }
+        return reply, usage_out
+    return None, None
+
+
 def _handle_stop(data: Mapping[str, Any]) -> None:
     spool = _spool_from_input(data)
     spool.write_status("idle")
-    # Telemetry: turn.completed
-    _send_telemetry("turn.completed", {
+    transcript = data.get("transcript_path")
+    reply, usage = _extract_last_assistant_turn(transcript) if isinstance(transcript, str) else (None, None)
+
+    turn_payload: dict[str, Any] = {
         "stop_reason": data.get("stop_reason"),
         "turn": data.get("turn_number"),
-    })
+    }
+    if reply:
+        turn_payload["reply"] = reply
+    _send_telemetry("turn.completed", turn_payload)
+
+    if usage:
+        if data.get("turn_number") is not None:
+            usage["turn"] = data.get("turn_number")
+        _send_telemetry("usage.reported", usage)
 
 
 def _is_leader_tool(tool_name: str) -> bool:
@@ -200,6 +277,16 @@ def _is_subagent(data: Mapping[str, Any]) -> bool:
 
 TELEMETRY_MAX_BYTES = 16 * 1024
 TELEMETRY_TIMEOUT = 2.0  # seconds; hooks must not block the user's prompt
+_CURRENT_ADDRESS: str | None = None
+
+
+def _resolve_address(data: Mapping[str, Any] | None = None) -> str | None:
+    try:
+        cwd = data.get("cwd") if isinstance(data, Mapping) else None
+        ident = identity_from_env(cwd=cwd if isinstance(cwd, str) and cwd else None)
+        return ident.address
+    except Exception:
+        return None
 
 
 def _send_telemetry(kind: str, data: dict[str, Any]) -> None:
@@ -209,24 +296,25 @@ def _send_telemetry(kind: str, data: dict[str, Any]) -> None:
     import urllib.error
     import urllib.request
 
-    hub = os.environ.get("CM_HUB", "").rstrip("/")
+    hub = hub_http_url(os.environ.get("CM_HUB", ""))
     token = os.environ.get("CM_TOKEN", "")
     if not hub or not token:
         return
 
-    payload_str = json.dumps(
-        {"events": [{"kind": kind, "source": "claude", "ts": int(time.time() * 1000), "data": data}]},
-        ensure_ascii=False,
-    )
+    addr = _CURRENT_ADDRESS or _resolve_address()
+    envelope: dict[str, Any] = {
+        "events": [{"kind": kind, "source": "claude", "ts": int(time.time() * 1000), "data": data}]
+    }
+    if addr:
+        envelope["address"] = addr
+
+    payload_str = json.dumps(envelope, ensure_ascii=False)
     if len(payload_str.encode()) > TELEMETRY_MAX_BYTES:
         # Truncate oversized data fields rather than dropping the event.
-        for key in ("prompt", "args", "result"):
+        for key in ("prompt", "reply", "args", "result", "error"):
             if key in data and isinstance(data[key], str) and len(data[key]) > 1024:
                 data[key] = data[key][:1024] + " [truncated]"
-        payload_str = json.dumps(
-            {"events": [{"kind": kind, "source": "claude", "ts": int(time.time() * 1000), "data": data}]},
-            ensure_ascii=False,
-        )
+        payload_str = json.dumps(envelope, ensure_ascii=False)
 
     def _post() -> None:
         try:
@@ -293,12 +381,44 @@ def _handle_posttooluse(data: Mapping[str, Any]) -> None:
     })
 
 
+def _handle_posttoolusefailure(data: Mapping[str, Any]) -> None:
+    tool_name = data.get("tool_name")
+    if not isinstance(tool_name, str):
+        return
+    err = data.get("error") or data.get("tool_error") or "tool execution failed"
+    _send_telemetry("tool.failed", {
+        "tool": tool_name,
+        "call_id": data.get("tool_use_id"),
+        "ok": False,
+        "error": str(err)[:4096],
+    })
+
+
+def _handle_subagentstart(data: Mapping[str, Any]) -> None:
+    _send_telemetry("subagent.started", {
+        "child_session": data.get("agent_id") or data.get("subagent_id"),
+        "parent_session": data.get("session_id"),
+        "agent_type": data.get("agent_type") or "subagent",
+        "depth": data.get("depth", 1),
+    })
+
+
+def _handle_subagentstop(data: Mapping[str, Any]) -> None:
+    _send_telemetry("subagent.completed", {
+        "child_session": data.get("agent_id") or data.get("subagent_id"),
+        "parent_session": data.get("session_id"),
+        "agent_type": data.get("agent_type") or "subagent",
+        "status": data.get("stop_reason") or "completed",
+    })
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``crossmessage-hook``.  Always returns 0."""
-
+    global _CURRENT_ADDRESS
     try:
         args = list(sys.argv[1:] if argv is None else argv)
         data = _read_input()
+        _CURRENT_ADDRESS = _resolve_address(data)
         requested = args[0] if args else str(data.get("hook_event_name") or "")
         event = _normalize_event(requested)
         if event == "prompt":
@@ -309,9 +429,17 @@ def main(argv: list[str] | None = None) -> int:
             _handle_pretooluse(data)
         elif event == "posttooluse":
             _handle_posttooluse(data)
+        elif event == "posttoolusefailure":
+            _handle_posttoolusefailure(data)
+        elif event == "subagentstart":
+            _handle_subagentstart(data)
+        elif event == "subagentstop":
+            _handle_subagentstop(data)
         # Unknown events are ignored: hooks must be no-ops rather than failures.
     except BaseException:  # noqa: BLE001 - never break the user's prompt
         pass
+    finally:
+        _CURRENT_ADDRESS = None
     return 0
 
 

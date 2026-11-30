@@ -131,13 +131,37 @@ async fn run(socket: WebSocket, state: Arc<AppState>, _permit: OwnedSemaphorePer
                                     state.proxies.update_launch_state(launch_id, lifecycle);
                                 }
                             }
-                            Ok(ProxyClientFrame::ProxyEvent { launch_id, state: lifecycle, .. }) => {
-                                if state
-                                    .proxies
-                                    .get_launch(launch_id)
-                                    .is_some_and(|launch| launch.proxy_id == proxy_id)
+                            Ok(ProxyClientFrame::ProxyEvent {
+                                launch_id,
+                                state: lifecycle,
+                                pid,
+                                exit_code,
+                                message,
+                                started_at,
+                            }) => {
+                                if let Some(launch) = state.proxies.get_launch(launch_id)
+                                    && launch.proxy_id == proxy_id
                                 {
                                     state.proxies.update_launch_state(launch_id, lifecycle);
+                                    if let Some(agent_id) = launch.agent_id {
+                                        let state_str = serde_json::to_value(lifecycle)
+                                            .ok()
+                                            .and_then(|v| v.as_str().map(str::to_string))
+                                            .unwrap_or_else(|| format!("{lifecycle:?}").to_lowercase());
+                                        state.events.push(
+                                            agent_id,
+                                            format!("launch.{state_str}"),
+                                            "proxy",
+                                            serde_json::json!({
+                                                "launch_id": launch_id,
+                                                "state": state_str,
+                                                "pid": pid,
+                                                "exit_code": exit_code,
+                                                "message": message,
+                                                "started_at": started_at,
+                                            }),
+                                        );
+                                    }
                                 }
                             }
                             Ok(ProxyClientFrame::ProxyHello { .. }) => {

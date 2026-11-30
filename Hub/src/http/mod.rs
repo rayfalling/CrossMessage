@@ -40,6 +40,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/ui", get(web::ui_console))
         .route("/ui/", get(web::ui_console))
+        .route("/ui/{*path}", get(web::ui_asset))
         .route("/api/ui/snapshot", get(web::ui_snapshot))
         .route("/api/agents/{agent_id}/events", get(web::agent_events))
         .route("/api/agents/{agent_id}/events", axum::routing::delete(web::clear_agent_events))

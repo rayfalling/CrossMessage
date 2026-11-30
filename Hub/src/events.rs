@@ -13,6 +13,15 @@ use crate::util::now_ms;
 pub const MAX_EVENTS: usize = 2000;
 const BROADCAST_CAP: usize = 256;
 
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct AgentEventStats {
+    pub event_count: usize,
+    pub error_count: usize,
+    pub has_subagents: bool,
+    pub last_event_at: Option<i64>,
+    pub last_seq: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
     pub event_id: Uuid,
@@ -107,11 +116,23 @@ impl EventStore {
         source: impl Into<String>,
         data: serde_json::Value,
     ) -> AgentEvent {
+        self.push_with_ts(agent_id, kind, source, now_ms(), data)
+    }
+
+    pub fn push_with_ts(
+        &self,
+        agent_id: Uuid,
+        kind: impl Into<String>,
+        source: impl Into<String>,
+        ts: i64,
+        data: serde_json::Value,
+    ) -> AgentEvent {
+        let now = now_ms();
         let event = AgentEvent {
             event_id: Uuid::now_v7(),
             seq: 0,
-            ts: now_ms(),
-            received_at: now_ms(),
+            ts: if ts > 0 { ts } else { now },
+            received_at: now,
             agent_id,
             kind: kind.into(),
             source: source.into(),
@@ -132,6 +153,35 @@ impl EventStore {
             });
         }
         event
+    }
+
+    pub fn clear(&self, agent_id: Uuid) {
+        if let Some(entry) = self.buckets.get(&agent_id) {
+            let mut bucket = entry.lock().unwrap();
+            bucket.ring.clear();
+        }
+    }
+
+    pub fn stats_for(&self, agent_id: Uuid) -> AgentEventStats {
+        let Some(entry) = self.buckets.get(&agent_id) else {
+            return AgentEventStats::default();
+        };
+        let bucket = entry.lock().unwrap();
+        let mut stats = AgentEventStats {
+            event_count: bucket.ring.len(),
+            last_seq: bucket.ring.back().map(|e| e.seq).unwrap_or(0),
+            last_event_at: bucket.ring.back().map(|e| e.ts),
+            ..Default::default()
+        };
+        for ev in &bucket.ring {
+            if ev.kind == "error" || ev.kind == "tool.failed" || ev.kind == "launch.failed" {
+                stats.error_count += 1;
+            }
+            if ev.kind.starts_with("subagent.") {
+                stats.has_subagents = true;
+            }
+        }
+        stats
     }
 
     pub fn since(&self, agent_id: Uuid, after: u64) -> Vec<AgentEvent> {

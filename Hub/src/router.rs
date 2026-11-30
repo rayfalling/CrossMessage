@@ -70,6 +70,22 @@ pub async fn route(
             };
             let to = envelope.to.clone();
             let envelope_id = envelope.id;
+            let recipients: Vec<Uuid> = state
+                .registry
+                .summaries()
+                .into_iter()
+                .map(|a| a.id)
+                .filter(|id| *id != sender.id)
+                .collect();
+            let ev_data = message_event_data(&envelope, "broadcast", None, None, None, false);
+            state
+                .events
+                .push(sender.id, "message.sent", "hub", ev_data.clone());
+            for rid in recipients {
+                state
+                    .events
+                    .push(rid, "message.received", "hub", ev_data.clone());
+            }
             state
                 .registry
                 .broadcast_except(&ServerFrame::Msg { msg: envelope }, Some(sender.id));
@@ -235,6 +251,28 @@ async fn route_direct(
                     tracing::warn!(%err, "failed to delete undeliverable ephemeral message");
                 }
             }
+            let sent_data = message_event_data(
+                &stored,
+                "direct",
+                Some(recipient.address.clone()),
+                Some(recipient.id),
+                None,
+                false,
+            );
+            let recv_data = message_event_data(
+                &stored,
+                "direct",
+                Some(sender.address.clone()),
+                Some(sender.id),
+                None,
+                false,
+            );
+            state
+                .events
+                .push(sender.id, "message.sent", "hub", sent_data);
+            state
+                .events
+                .push(recipient.id, "message.received", "hub", recv_data);
             state
                 .store
                 .audit(
@@ -263,6 +301,35 @@ async fn route_direct(
                     seq: stored.seq,
                     to: stored.to.clone(),
                 };
+                let recipient_addr = state
+                    .store
+                    .get_agent(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.address);
+                let sent_data = message_event_data(
+                    &stored,
+                    "direct",
+                    recipient_addr,
+                    Some(id),
+                    None,
+                    true,
+                );
+                let recv_data = message_event_data(
+                    &stored,
+                    "direct",
+                    Some(sender.address.clone()),
+                    Some(sender.id),
+                    None,
+                    true,
+                );
+                state
+                    .events
+                    .push(sender.id, "message.sent", "hub", sent_data);
+                state
+                    .events
+                    .push(id, "message.received", "hub", recv_data);
                 state
                     .store
                     .audit(
@@ -334,12 +401,33 @@ async fn route_room(
         msg: stored.clone(),
     };
     let mut fanout = 0usize;
-    for member in state.rooms.members(room) {
-        if member == sender.id {
+    let room_members = state.rooms.members(room);
+    for member in &room_members {
+        if *member == sender.id {
             continue;
         }
-        if state.registry.push(member, &frame) {
+        if state.registry.push(*member, &frame) {
             fanout += 1;
+        }
+    }
+
+    let sent_data = message_event_data(&stored, "room", None, None, Some(room), false);
+    state
+        .events
+        .push(sender.id, "message.sent", "hub", sent_data);
+    let recv_data = message_event_data(
+        &stored,
+        "room",
+        Some(sender.address.clone()),
+        Some(sender.id),
+        Some(room),
+        false,
+    );
+    for member in &room_members {
+        if *member != sender.id {
+            state
+                .events
+                .push(*member, "message.received", "hub", recv_data.clone());
         }
     }
 
@@ -362,6 +450,66 @@ async fn route_room(
         seq: stored.seq,
         to: stored.to.clone(),
     })
+}
+
+const MAX_MSG_EVENT_BYTES: usize = 16 * 1024;
+
+fn message_event_data(
+    envelope: &Envelope,
+    delivery: &str,
+    peer: Option<String>,
+    peer_id: Option<Uuid>,
+    room: Option<&str>,
+    offline: bool,
+) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "msg_id": envelope.id,
+        "seq": envelope.seq,
+        "from": envelope.from,
+        "from_id": envelope.from_id,
+        "msg_kind": envelope.kind,
+        "delivery": delivery,
+        "ack_required": envelope.ack_required,
+        "thread_id": envelope.thread_id,
+        "reply_to": envelope.reply_to,
+        "peer": peer,
+        "peer_id": peer_id,
+        "room": room,
+        "offline": offline,
+    });
+    if let Some(map) = obj.as_object_mut() {
+        match &envelope.body {
+            Body::Text(tb) => {
+                if tb.text.len() > MAX_MSG_EVENT_BYTES {
+                    let mut end = MAX_MSG_EVENT_BYTES;
+                    while end > 0 && !tb.text.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    map.insert(
+                        "text".to_string(),
+                        serde_json::Value::String(tb.text[..end].to_string()),
+                    );
+                    map.insert("truncated".to_string(), serde_json::Value::Bool(true));
+                } else {
+                    map.insert(
+                        "text".to_string(),
+                        serde_json::Value::String(tb.text.clone()),
+                    );
+                }
+            }
+            Body::File(fb) => {
+                map.insert(
+                    "file".to_string(),
+                    serde_json::json!({
+                        "file_id": fb.file_id,
+                        "name": fb.name,
+                        "size": fb.size,
+                    }),
+                );
+            }
+        }
+    }
+    obj
 }
 
 fn internal(what: &str, err: anyhow::Error) -> HubError {

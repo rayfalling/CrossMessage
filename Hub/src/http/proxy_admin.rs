@@ -323,6 +323,7 @@ pub async fn input(
     let Some(launch) = state.proxies.get_launch(launch_id) else {
         return error_response(&HubError::UnknownAgent(launch_id.to_string()));
     };
+    let input_text = request.text.clone();
     let frame = HubProxyFrame::ProxyCmd {
         request_id: Uuid::now_v7(),
         command: "input".to_string(),
@@ -342,6 +343,28 @@ pub async fn input(
     };
     if !state.proxies.send(launch.proxy_id, &frame) {
         return error_response(&HubError::ProxyOffline);
+    }
+    if let Some(agent_id) = launch.agent_id {
+        let truncated = input_text.len() > 16384;
+        let text = if truncated {
+            let mut end = 16384;
+            while end > 0 && !input_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            &input_text[..end]
+        } else {
+            input_text.as_str()
+        };
+        state.events.push(
+            agent_id,
+            "operator.input",
+            "hub",
+            serde_json::json!({
+                "launch_id": launch_id,
+                "text": text,
+                "truncated": truncated,
+            }),
+        );
     }
     Json(serde_json::json!({"accepted": true, "launch_id": launch_id})).into_response()
 }

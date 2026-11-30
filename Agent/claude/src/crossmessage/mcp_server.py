@@ -45,6 +45,7 @@ from .protocol import (
     validate_status,
 )
 from .spool import Spool, default_spool_dir
+from .telemetry import telemetry_poller
 
 logger = logging.getLogger("crossmessage.mcp")
 
@@ -168,6 +169,7 @@ class Runtime:
     config_error: str | None = None
     spool_error: str | None = None
     poller: asyncio.Task[None] | None = None
+    telemetry_task: asyncio.Task[None] | None = None
     known: "OrderedDict[str, dict[str, Any]]" = field(default_factory=OrderedDict)
     push_tasks: set[asyncio.Task[None]] = field(default_factory=set)
 
@@ -924,16 +926,21 @@ async def _amain() -> None:
         runtime.poller = asyncio.create_task(
             spool_poller(runtime), name="crossmessage-spool-poller"
         )
+        runtime.telemetry_task = asyncio.create_task(
+            telemetry_poller(runtime), name="crossmessage-telemetry-poller"
+        )
     try:
         await server.run_stdio_async()
     finally:
-        if runtime.poller is not None:
-            runtime.poller.cancel()
-            try:
-                await runtime.poller
-            except (asyncio.CancelledError, Exception):
-                pass
-            runtime.poller = None
+        for task_attr in ("telemetry_task", "poller"):
+            task = getattr(runtime, task_attr, None)
+            if task is not None:
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                setattr(runtime, task_attr, None)
         if runtime.client is not None:
             await runtime.client.close()
 

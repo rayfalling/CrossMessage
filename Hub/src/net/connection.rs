@@ -307,34 +307,30 @@ async fn resolve_and_register(
     }
 
     // In shared mode, if the agent reconnects with a new machine name but the
-    // same harness/name, migrate the old identity to the new address so the
-    // agent keeps its id and inbox instead of appearing as a new stranger.
-    let migrated_id = if existing_id.is_none() && info.id.is_none() {
+    // same harness/name (and the old identity is offline), migrate the old
+    // identity to the new address so the agent keeps its id and inbox instead
+    // of appearing as a new stranger.
+    let migrated_id = if matches!(auth, AuthKind::Shared)
+        && existing_id.is_none()
+        && info.id.is_none()
+    {
         let suffix = format!("/{}/{}", info.harness, info.name);
         let found = state
             .identities
             .iter()
             .find(|entry| {
                 let k = entry.key();
-                k.ends_with(&suffix) && *k != address
+                k.ends_with(&suffix) && *k != address && !state.registry.contains(*entry.value())
             })
-            .map(|entry| *entry.value());
-        if let Some(old_id) = found {
-            // Remove the stale address binding; the new address is inserted below.
-            let old_address = state
-                .identities
-                .iter()
-                .find(|e| *e.value() == old_id && *e.key() != address)
-                .map(|e| e.key().clone());
-            if let Some(old_addr) = old_address {
-                state.identities.remove(&old_addr);
-                tracing::info!(
-                    old_address = %old_addr,
-                    new_address = %address,
-                    agent = %old_id,
-                    "migrating agent identity to new machine name"
-                );
-            }
+            .map(|entry| (entry.key().clone(), *entry.value()));
+        if let Some((old_addr, old_id)) = found {
+            state.identities.remove(&old_addr);
+            tracing::info!(
+                old_address = %old_addr,
+                new_address = %address,
+                agent = %old_id,
+                "migrating offline agent identity to new machine name"
+            );
             Some(old_id)
         } else {
             None
@@ -823,6 +819,15 @@ async fn handle_frame(state: &Arc<AppState>, entry: &Arc<AgentEntry>, frame: Cli
         }
         ClientFrame::Status { status } => {
             entry.set_status(status);
+            state.events.push(
+                entry.id,
+                "agent.status",
+                "hub",
+                serde_json::json!({
+                    "status": status,
+                    "address": entry.address,
+                }),
+            );
             broadcast_presence(state);
             true
         }
@@ -864,6 +869,18 @@ async fn handle_frame(state: &Arc<AppState>, entry: &Arc<AgentEntry>, frame: Cli
                 if !effective.iter().any(|room| room.name == requested.name) {
                     send_error(entry, HubError::NotJoined(requested.name.clone()));
                 }
+            }
+
+            if !acked.is_empty() || !effective.is_empty() {
+                state.events.push(
+                    entry.id,
+                    "message.acked",
+                    "hub",
+                    serde_json::json!({
+                        "ids": acked,
+                        "rooms": effective,
+                    }),
+                );
             }
 
             if !acked.is_empty() {
@@ -1195,6 +1212,17 @@ async fn handle_rename(
 
     match outcome {
         Ok(()) => {
+            state.events.push(
+                entry.id,
+                "agent.renamed",
+                "hub",
+                serde_json::json!({
+                    "previous_address": previous_address,
+                    "address": address,
+                    "old_name": entry.info.name,
+                    "new_name": info.name,
+                }),
+            );
             state
                 .store
                 .audit(

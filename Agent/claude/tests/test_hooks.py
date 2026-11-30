@@ -355,3 +355,83 @@ def test_send_telemetry_truncates_large_data(monkeypatch) -> None:
     args = payload["events"][0]["data"]["args"]
     assert len(args) <= 1024 + len(" [truncated]")
     assert args.endswith("[truncated]")
+
+
+def test_stop_extracts_assistant_reply_and_usage_from_transcript(monkeypatch, tmp_path) -> None:
+    """Stop hook parses transcript_path to attach reply and emit usage.reported."""
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(hooks, "_send_telemetry", lambda k, d: posted.append((k, d)))
+    monkeypatch.setenv("CM_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("CM_MACHINE", "m")
+    monkeypatch.setenv("CM_AGENT", "a")
+
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text(
+        "\n".join([
+            json.dumps({"type": "user", "message": {"role": "user", "content": "hi"}}),
+            json.dumps({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-sonnet-5-5",
+                    "content": [{"type": "text", "text": "Here is the answer."}],
+                    "usage": {
+                        "input_tokens": 1200,
+                        "output_tokens": 85,
+                        "cache_read_input_tokens": 900,
+                        "cache_creation_input_tokens": 100,
+                    },
+                },
+            }),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    import io, sys
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "hook_event_name": "Stop",
+        "cwd": str(tmp_path),
+        "stop_reason": "end_turn",
+        "turn_number": 2,
+        "transcript_path": str(transcript),
+    })))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+
+    hooks.main(["stop"])
+
+    by_kind = {k: d for k, d in posted}
+    assert "turn.completed" in by_kind
+    assert by_kind["turn.completed"]["reply"] == "Here is the answer."
+    assert "usage.reported" in by_kind
+    assert by_kind["usage.reported"]["model"] == "claude-sonnet-5-5"
+    assert by_kind["usage.reported"]["input_tokens"] == 1200
+    assert by_kind["usage.reported"]["cache_read_tokens"] == 900
+
+
+def test_posttoolusefailure_and_subagent_hooks(monkeypatch, tmp_path) -> None:
+    """PostToolUseFailure emits tool.failed and SubagentStop emits subagent.completed."""
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(hooks, "_send_telemetry", lambda k, d: posted.append((k, d)))
+
+    import io, sys
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "hook_event_name": "PostToolUseFailure",
+        "tool_name": "Bash",
+        "tool_use_id": "call_1",
+        "error": "exit code 1",
+    })))
+    hooks.main(["post-tool-use-failure"])
+
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "hook_event_name": "SubagentStop",
+        "agent_id": "sub_123",
+        "agent_type": "Explore",
+        "stop_reason": "done",
+    })))
+    hooks.main(["subagent-stop"])
+
+    kinds = [k for k, _ in posted]
+    assert kinds == ["tool.failed", "subagent.completed"]
+    assert posted[0][1]["error"] == "exit code 1"
+    assert posted[1][1]["child_session"] == "sub_123"
+
