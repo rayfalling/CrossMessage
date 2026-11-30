@@ -144,7 +144,7 @@ function mountConsoleView() {
   mainRoot.replaceChildren(sidebarEl, contentEl, inspectorEl);
 
   const cleanups = [
-    mountSidebar(sidebarEl),
+    mountSidebar(sidebarEl, { onRefresh: () => poll() }),
     mountAgentHead(agentHeadEl, { onRefresh: () => poll() }),
     mountQuestionBanner(questionBannerEl),
     mountTabSystem(tabsEl, viewEl),

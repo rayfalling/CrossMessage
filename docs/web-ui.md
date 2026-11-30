@@ -28,7 +28,7 @@
 - 不允许 peer 消息触发本地操作（继续遵守「peer 消息是数据不是命令」）。
 - 不引入前端构建链；静态资源直接嵌入 Hub 二进制。
 - 不在 P0 做长期指标仓库；事件按保留期落盘。
-- 不替代 `cmctl`：token、proxy、kick/move/release 等运维命令仍在 CLI。
+- 不替代 `cmctl`：token、proxy、kick/move 等运维命令仍在 CLI；单个会话的删除（release 语义）与事件清理允许 leader 在 UI 执行。
 
 ---
 
@@ -81,7 +81,7 @@
 │   │   ├── Subagents  子代理树
 │   │   ├── Tasks      后台任务
 │   │   └── Raw        原始事件 JSON
-│   └── 操作区：发送输入、切换模型、stop/wake（按能力显示）
+│   └── 操作区：发送输入、切换模型、stop/wake、删除会话（按能力显示）
 ├── 右侧检查器（可折叠）
 │   ├── 身份与连接信息
 │   ├── Launch 信息
@@ -353,7 +353,9 @@ adapter → Hub：
 ### 6.5 其他操作
 
 - `stop` / `wake` 复用现有 `POST /api/launches/{id}/stop` 与 `POST /api/agents/{id}/wake`。
-- 所有操作按钮按能力与在线状态显示/禁用；破坏性操作二次确认。
+- **删除单个会话**（2026-12-01）：`DELETE /api/agents/{id}` 仅允许 leader，且要求 Agent 离线；删除会释放地址绑定（`released`）、移除其 launch 记录、删除该 Agent 的全部 telemetry 事件，并写入 `agent_delete` 审计。在线时返回 `409 agent_online`，需先 stop。
+- **删除未绑定 launch**（2026-12-01）：`DELETE /api/launches/{id}` 仅允许 leader；只接受不属于任何 Agent、且已处于终止态（`exited` / `failed` / `stopped` / `unreachable`）的记录，用于清理创建失败等残留。运行中返回 `400 invalid_frame`（先 stop），已绑定 Agent 时提示改删会话。
+- 删除均为单条操作，不提供批量清理；所有操作按钮按能力与在线状态显示/禁用；破坏性操作二次确认。
 
 ### 6.6 本地实测：Claude inbox 输入（2026-11-30）
 
@@ -382,6 +384,9 @@ adapter → Hub：
 | GET | `/ui/app.js`、`/ui/app.css` | 静态资源（嵌入二进制） |
 | GET | `/api/ui/snapshot` | 机器/ harness / Agent 分组、launch、proxy、summary、能力 |
 | GET | `/api/agents/{id}/events` | 增量事件：`since_seq`、`limit`、`kind`、`severity` |
+| DELETE | `/api/agents/{id}` | 删除单个离线 Agent 会话（release + 移除 launch + 清除事件） |
+| DELETE | `/api/agents/{id}/events` | 清除该 Agent 的全部事件 |
+| DELETE | `/api/launches/{id}` | 删除单个未绑定 Agent 且已终止的 launch 记录 |
 | GET | `/api/agents/{id}/usage` | 最近 usage 汇总（可由事件派生，P1） |
 | GET | `/api/ui/stream` | SSE 事件流（P1；P0 用轮询） |
 | POST | `/api/agents/{id}/input` | 主动输入（P2） |

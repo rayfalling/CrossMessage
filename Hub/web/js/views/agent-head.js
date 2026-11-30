@@ -1,7 +1,7 @@
 import { h, setText, setClass } from '../dom.js';
 import { t, onLangChange } from '../i18n.js';
 import { store } from '../store.js';
-import { stopLaunch, wakeAgent, clearAgentEvents } from '../api.js';
+import { stopLaunch, wakeAgent, clearAgentEvents, deleteAgent } from '../api.js';
 
 export function mountAgentHead(root, { onRefresh }) {
   const emptyMsg = h('div', { class: 'empty-state', style: { padding: '4px 0' }, text: t('selectAgent') });
@@ -56,12 +56,29 @@ export function mountAgentHead(root, { onRefresh }) {
     },
   });
 
+  const btnDelete = h('button', {
+    class: 'btn danger',
+    text: t('deleteSession'),
+    onClick: async () => {
+      const agent = store.getSelectedAgent();
+      if (!agent) return;
+      if (!confirm(t('deleteConfirm', { name: agent.name }))) return;
+      try {
+        await deleteAgent(agent.id);
+        store.selectAgent(null);
+        onRefresh();
+      } catch (e) {
+        alert(t('deleteFailed') + e.message);
+      }
+    },
+  });
+
   const detailBox = h(
     'div',
     { class: 'hidden' },
     h('div', { class: 'title-row' }, nameEl, addrEl, roleBadge, statusBadge, bgBadge, monBadge, ptyBadge),
     h('div', { class: 'meta-row' }, cwdWrap, launchWrap, roomsWrap),
-    h('div', { id: 'agent-actions' }, btnStop, btnWake, btnClear),
+    h('div', { id: 'agent-actions' }, btnStop, btnWake, btnClear, btnDelete),
   );
 
   root.replaceChildren(emptyMsg, detailBox);
@@ -140,6 +157,9 @@ export function mountAgentHead(root, { onRefresh }) {
     setText(btnStop, t('stop'));
     setText(btnWake, t('wake'));
     setText(btnClear, t('clearEvents'));
+    setText(btnDelete, t('deleteSession'));
+    btnDelete.disabled = online;
+    btnDelete.title = online ? t('deleteOfflineOnly') : '';
   }
 
   render();

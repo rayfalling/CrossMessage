@@ -1,6 +1,7 @@
 import { h, setText, setClass, reconcileKeyed, fmtCompact } from '../dom.js';
 import { t, onLangChange } from '../i18n.js';
 import { store } from '../store.js';
+import { deleteAgent, deleteLaunch } from '../api.js';
 
 const FILTER_DEFS = [
   ['online', 'filterOnline'],
@@ -12,7 +13,7 @@ const FILTER_DEFS = [
 
 const ACTIVE_WINDOW_MS = 5 * 60 * 1000;
 
-export function mountSidebar(root) {
+export function mountSidebar(root, { onRefresh } = {}) {
   const searchInput = h('input', {
     id: 'search',
     type: 'text',
@@ -47,6 +48,18 @@ export function mountSidebar(root) {
 
   // Single delegated click listener for entire tree — zero listener leaks
   treeEl.addEventListener('click', (e) => {
+    const delBtn = e.target.closest('.card-delete');
+    if (delBtn) {
+      e.stopPropagation();
+      const agentCard = delBtn.closest('.agent-card[data-agent-id]');
+      if (agentCard) {
+        requestAgentDelete(agentCard);
+        return;
+      }
+      const launchCard = delBtn.closest('.agent-card[data-launch-id]');
+      if (launchCard) requestLaunchDelete(launchCard);
+      return;
+    }
     const header = e.target.closest('.group-header[data-key]');
     if (header) {
       store.toggleGroup(header.dataset.key);
@@ -57,6 +70,31 @@ export function mountSidebar(root) {
       store.selectAgent(card.dataset.agentId, card.dataset.launchId || null);
     }
   });
+
+  async function requestAgentDelete(card) {
+    const agentId = card.dataset.agentId;
+    const name = card.querySelector('.agent-name')?.textContent || agentId;
+    if (!confirm(t('deleteConfirm', { name }))) return;
+    try {
+      await deleteAgent(agentId);
+      if (store.state.selectedAgentId === agentId) store.selectAgent(null);
+      onRefresh?.();
+    } catch (err) {
+      alert(t('deleteFailed') + err.message);
+    }
+  }
+
+  async function requestLaunchDelete(card) {
+    const launchId = card.dataset.launchId;
+    const name = card.querySelector('.agent-name')?.textContent || launchId;
+    if (!confirm(t('deleteConfirm', { name }))) return;
+    try {
+      await deleteLaunch(launchId);
+      onRefresh?.();
+    } catch (err) {
+      alert(t('deleteFailed') + err.message);
+    }
+  }
 
   root.replaceChildren(searchInput, filtersBar, treeEl, emptyEl);
 
@@ -101,13 +139,14 @@ export function mountSidebar(root) {
     const err = h('span', { class: 'err-badge hidden' });
     const sub = h('span', { class: 'sub-badge hidden' });
     const evCount = h('span', { class: 'ev-count' });
+    const del = h('button', { class: 'card-delete hidden', text: '✕' });
     const el = h(
       'div',
       { class: 'agent-card' },
-      h('div', { class: 'agent-row1' }, dot, name, status),
+      h('div', { class: 'agent-row1' }, dot, name, status, del),
       h('div', { class: 'agent-row2' }, role, launch, qBadge, bgBadge, monBadge, err, sub, evCount),
     );
-    el._refs = { dot, name, status, role, launch, qBadge, bgBadge, monBadge, err, sub, evCount };
+    el._refs = { dot, name, status, role, launch, qBadge, bgBadge, monBadge, err, sub, evCount, del };
     return el;
   }
 
@@ -190,6 +229,8 @@ export function mountSidebar(root) {
       r.sub.classList.add('hidden');
     }
     setText(r.evCount, agent.event_count > 0 ? fmtCompact(agent.event_count) : '');
+    r.del.title = online ? t('deleteOfflineOnly') : t('deleteSession');
+    r.del.classList.toggle('hidden', online);
   }
 
   function createHarnessGroup() {
@@ -218,13 +259,14 @@ export function mountSidebar(root) {
     const name = h('span', { class: 'agent-name' });
     const st = h('span', { class: 'agent-status' });
     const cwd = h('span');
+    const del = h('button', { class: 'card-delete hidden', text: '✕' });
     const el = h(
       'div',
       { class: 'agent-card' },
-      h('div', { class: 'agent-row1' }, h('span', { class: 'status-dot offline' }), name, st),
+      h('div', { class: 'agent-row1' }, h('span', { class: 'status-dot offline' }), name, st, del),
       h('div', { class: 'agent-row2' }, cwd),
     );
-    el._refs = { name, st, cwd };
+    el._refs = { name, st, cwd, del };
     return el;
   }
 
@@ -323,6 +365,10 @@ export function mountSidebar(root) {
                 setText(uEl._refs.name, l.name || l.harness);
                 setText(uEl._refs.st, l.state);
                 setText(uEl._refs.cwd, l.cwd || '');
+                uEl.dataset.launchId = l.launch_id;
+                const terminal = ['exited', 'failed', 'stopped', 'unreachable'].includes(l.state);
+                uEl._refs.del.title = terminal ? t('deleteSession') : t('deleteOfflineOnly');
+                uEl._refs.del.classList.toggle('hidden', !terminal);
               });
             }
           },

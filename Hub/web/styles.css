@@ -231,6 +231,18 @@ body {
 .agent-card.waiting { border-color: var(--accent-bright); box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent); }
 .agent-card.selected { border-color: var(--accent-bright); background: color-mix(in srgb, var(--accent) 16%, transparent); }
 .agent-row1 { display: flex; align-items: center; gap: 8px; }
+.card-delete {
+  margin-left: auto;
+  background: transparent;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1;
+  padding: 0 2px;
+}
+.card-delete:hover { color: var(--red-bright); }
 .status-dot { width: 9px; height: 9px; border-radius: 50%; flex-shrink: 0; }
 .status-dot.online { background: var(--green-bright); box-shadow: 0 0 5px color-mix(in srgb, var(--green-bright) 50%, transparent); }
 .status-dot.busy { background: var(--yellow-bright); box-shadow: 0 0 6px color-mix(in srgb, var(--yellow-bright) 60%, transparent); animation: pulse-dot 1.4s infinite; }

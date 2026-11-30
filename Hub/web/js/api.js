@@ -68,6 +68,14 @@ export function clearAgentEvents(agentId) {
   return requestJson(`/api/agents/${agentId}/events`, { method: 'DELETE' });
 }
 
+export function deleteAgent(agentId) {
+  return requestJson(`/api/agents/${agentId}`, { method: 'DELETE' });
+}
+
+export function deleteLaunch(launchId) {
+  return requestJson(`/api/launches/${launchId}`, { method: 'DELETE' });
+}
+
 export function triggerAuditDownload() {
   const today = new Date();
   const date =

@@ -1,6 +1,6 @@
 mod common;
 
-use common::{TestHub, TOKEN};
+use common::{TOKEN, TestHub, wait_offline};
 use crossmessage_hub::events::{EventStore, MAX_EVENTS};
 use uuid::Uuid;
 
@@ -511,3 +511,92 @@ async fn activity_tracks_running_tool_and_ask_user_question() {
     assert!(a["pending_question"].is_null());
 }
 
+#[tokio::test]
+async fn delete_agent_requires_leader_and_an_offline_session() {
+    let hub = TestHub::start().await;
+    let (agent, _) = common::connect(&hub, "box", "claude-code", "temp-1", &["json"])
+        .await
+        .unwrap();
+    let agent_id = agent.id;
+    let client = reqwest::Client::new();
+    let url = hub.url(&format!("/api/agents/{agent_id}"));
+
+    let anonymous = client.delete(&url).send().await.unwrap();
+    assert_eq!(anonymous.status(), 401);
+
+    let online = client.delete(&url).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(online.status(), 409, "online sessions cannot be deleted");
+
+    drop(agent);
+    wait_offline(&hub, agent_id).await;
+
+    let deleted = client.delete(&url).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(deleted.status(), 200);
+    let body: serde_json::Value = deleted.json().await.unwrap();
+    assert_eq!(body["deleted"], true);
+    assert_eq!(body["agent_id"], agent_id.to_string());
+
+    let snap: serde_json::Value = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        snap["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["id"] != agent_id.to_string()),
+        "deleted session disappears from the snapshot"
+    );
+
+    // DELETE is idempotent: the released record still resolves, so a repeat
+    // delete succeeds without resurrecting the session.
+    let again = client.delete(&url).bearer_auth(TOKEN).send().await.unwrap();
+    assert_eq!(again.status(), 200);
+}
+
+#[tokio::test]
+async fn delete_agent_purges_telemetry_events() {
+    let hub = TestHub::start().await;
+    let (agent, _) = common::connect(&hub, "box", "claude-code", "temp-2", &["json"])
+        .await
+        .unwrap();
+    let agent_id = agent.id;
+    let client = reqwest::Client::new();
+
+    let ingest = client
+        .post(hub.url("/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({
+            "agent_id": agent_id,
+            "events": [
+                {"kind": "turn.started", "data": {"turn": 1, "prompt": "hi"}},
+                {"kind": "tool.started", "data": {"tool": "Read", "call_id": "c1"}}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ingest.status(), 200);
+
+    drop(agent);
+    wait_offline(&hub, agent_id).await;
+
+    let deleted = client
+        .delete(hub.url(&format!("/api/agents/{agent_id}")))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), 200);
+    let body: serde_json::Value = deleted.json().await.unwrap();
+    assert!(
+        body["removed_events"].as_u64().unwrap_or(0) >= 3,
+        "connect event plus telemetry should be purged, got {body}"
+    );
+}

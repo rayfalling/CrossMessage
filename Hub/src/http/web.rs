@@ -478,3 +478,113 @@ pub async fn clear_agent_events(
         Err(err) => error_response(&crate::error::HubError::Internal(err.to_string())),
     }
 }
+
+/// `DELETE /api/agents/:agent_id` — delete one offline agent session: release
+/// the address binding, drop its launch records, and purge its events.
+pub async fn delete_agent(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Response {
+    let identity = match require_leader(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(err) => return error_response(&err),
+    };
+    if state.registry.get(agent_id).is_some() {
+        return error_response(&crate::error::HubError::AgentOnline);
+    }
+    let mut record = match state.store.get_agent(agent_id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => {
+            return error_response(&crate::error::HubError::UnknownAgent(agent_id.to_string()));
+        }
+        Err(err) => {
+            tracing::error!(%err, "failed to load agent for deletion");
+            return error_response(&crate::error::HubError::Internal(
+                "delete failed".to_string(),
+            ));
+        }
+    };
+    let address = record.address.clone();
+    record.canonical = false;
+    record.released = true;
+    record.session_hash = None;
+    record.session_secret_hash = None;
+    if let Err(err) = state.store.remember_agent(record).await {
+        tracing::error!(%err, "failed to persist deleted agent");
+        return error_response(&crate::error::HubError::Internal(
+            "delete failed".to_string(),
+        ));
+    }
+    state.proxies.remove_launches_for_agent(agent_id);
+    state.identities.remove(&address);
+    state.events.clear(agent_id);
+    let removed_events = match state.store.prune_events(agent_id, i64::MAX).await {
+        Ok(removed) => removed,
+        Err(err) => {
+            tracing::warn!(%err, "failed to purge events for deleted agent");
+            0
+        }
+    };
+    state
+        .store
+        .audit(
+            "agent_delete",
+            serde_json::json!({
+                "agent_id": agent_id,
+                "address": address,
+                "by_token": identity.token_id,
+                "removed_events": removed_events,
+            }),
+        )
+        .await;
+    Json(serde_json::json!({
+        "deleted": true,
+        "agent_id": agent_id,
+        "address": address,
+        "removed_events": removed_events,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/launches/:launch_id` — delete one stopped/failed launch record
+/// that is not bound to an agent (e.g. a create that never connected).
+pub async fn delete_launch(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(launch_id): Path<Uuid>,
+) -> Response {
+    let identity = match require_leader(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(err) => return error_response(&err),
+    };
+    let Some(launch) = state.proxies.get_launch(launch_id) else {
+        return error_response(&crate::error::HubError::UnknownAgent(launch_id.to_string()));
+    };
+    if let Some(agent_id) = launch.agent_id {
+        return error_response(&crate::error::HubError::InvalidFrame(format!(
+            "launch is bound to agent {agent_id}; delete the agent session instead"
+        )));
+    }
+    if !launch.state.is_terminal() {
+        return error_response(&crate::error::HubError::InvalidFrame(
+            "stop the launch before deleting it".to_string(),
+        ));
+    }
+    state.proxies.remove_launch(launch_id);
+    state
+        .store
+        .audit(
+            "launch_delete",
+            serde_json::json!({
+                "launch_id": launch_id,
+                "machine": launch.machine,
+                "harness": launch.harness,
+                "name": launch.name,
+                "state": launch.state,
+                "by_token": identity.token_id,
+            }),
+        )
+        .await;
+    Json(serde_json::json!({"deleted": true, "launch_id": launch_id})).into_response()
+}

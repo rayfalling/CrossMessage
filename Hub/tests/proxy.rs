@@ -495,3 +495,127 @@ async fn create_is_rate_limited_per_token_identity() -> anyhow::Result<()> {
     assert_eq!(second.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }
+
+#[tokio::test]
+async fn delete_unbound_launch_requires_a_terminal_state() -> anyhow::Result<()> {
+    let hub = TestHub::start().await;
+    let mut proxy = proxy_ws(&hub).await?;
+    let welcome = hello_proxy(&mut proxy, "lin", "").await?;
+    assert_eq!(welcome["t"], "proxy_welcome");
+
+    let response = reqwest::Client::new()
+        .post(hub.url("/api/create"))
+        .bearer_auth(&hub.token)
+        .json(&serde_json::json!({
+            "machine": "lin",
+            "harness": "claude-code",
+            "cwd": "/tmp/job",
+            "prompt": "review",
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
+    let accepted: serde_json::Value = response.json().await?;
+    let launch_id = accepted["launch_id"].as_str().unwrap().to_string();
+    let _command = recv_json(&mut proxy).await?;
+
+    // Accepted/starting/running launches must be stopped first.
+    let active = reqwest::Client::new()
+        .delete(hub.url(&format!("/api/launches/{launch_id}")))
+        .bearer_auth(&hub.token)
+        .send()
+        .await?;
+    assert_eq!(active.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // A failed create that never connected stays unbound; it can be cleaned up.
+    send_json(
+        &mut proxy,
+        serde_json::json!({
+            "t": "proxy_event",
+            "launch_id": launch_id,
+            "state": "failed",
+            "message": "child never started",
+        }),
+    )
+    .await?;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let deleted = reqwest::Client::new()
+        .delete(hub.url(&format!("/api/launches/{launch_id}")))
+        .bearer_auth(&hub.token)
+        .send()
+        .await?;
+    assert_eq!(deleted.status(), reqwest::StatusCode::OK);
+
+    let snap: serde_json::Value = reqwest::Client::new()
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(&hub.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(
+        snap["launches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|l| l["launch_id"] != launch_id),
+        "deleted launch disappears from the snapshot"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn delete_launch_rejects_a_launch_bound_to_an_agent() -> anyhow::Result<()> {
+    let hub = TestHub::start().await;
+    let mut proxy = proxy_ws(&hub).await?;
+    hello_proxy(&mut proxy, "lin", "").await?;
+
+    let response = reqwest::Client::new()
+        .post(hub.url("/api/create"))
+        .bearer_auth(&hub.token)
+        .json(&serde_json::json!({
+            "machine": "lin",
+            "harness": "claude-code",
+            "cwd": "/tmp/job",
+            "prompt": "review",
+        }))
+        .send()
+        .await?;
+    let accepted: serde_json::Value = response.json().await?;
+    let launch_id = accepted["launch_id"].as_str().unwrap().to_string();
+    let command = recv_json(&mut proxy).await?;
+    let child_token = command["token"].as_str().expect("child token");
+    let session_secret = command["session_secret"].as_str().expect("session secret");
+    let name = command["agent"]["name"].as_str().expect("child name");
+
+    let (_child, _welcome) = connect_v2_session(
+        &hub,
+        child_token,
+        "lin",
+        "claude-code",
+        name,
+        None,
+        Some("child-session"),
+        Some(session_secret),
+        None,
+        &["json"],
+    )
+    .await?;
+
+    let rejected = reqwest::Client::new()
+        .delete(hub.url(&format!("/api/launches/{launch_id}")))
+        .bearer_auth(&hub.token)
+        .send()
+        .await?;
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = rejected.json().await?;
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("delete the agent session"),
+        "unexpected error: {body}"
+    );
+    Ok(())
+}
