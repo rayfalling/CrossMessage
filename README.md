@@ -201,8 +201,7 @@ Details: [`protocol/v1.md`](protocol/v1.md) and [`protocol/v2.md`](protocol/v2.m
 - [x] Rename/lookup, positive `send_result`, MessagePack, room auto-join retained
 - [x] Implement the revised Hub, adapters, and `cm-proxy`
 - [x] Fix the Claude adapter's MessagePack keepalive and HTTP file-plane authentication
-- [x] Two-machine validation of the revised model — 2026-11-30
-  - Not yet exercised: real member-token revoke, proxy machine-code mismatch, DSH subagent role downgrade.
+- [x] Two-machine validation of the revised model — 2026-11-30 (including member-token revoke, proxy machine-code mismatch, and DSH subagent downgrade)
 
 ### Lowest priority
 

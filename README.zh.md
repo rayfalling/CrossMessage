@@ -201,8 +201,7 @@ create 与 wake 是 leader 操作。create 请求指定机器、harness、工作
 - [x] 保留 rename/lookup、正向 `send_result`、MessagePack、房间自动加入
 - [x] 实现修订后的 Hub、adapter 与 `cm-proxy`
 - [x] 修复 Claude adapter 的 MessagePack 心跳与 HTTP 文件面鉴权
-- [x] 修订模型的双机验证 —— 2026-11-30
-  - 未实测：真实 member token revoke、proxy machine-code 不匹配、DSH subagent 角色降级。
+- [x] 修订模型的双机验证 —— 2026-11-30（含真实 member token revoke、proxy machine-code 不匹配、DSH subagent 降级）
 
 ### 最低优先级
 
