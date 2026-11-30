@@ -93,6 +93,12 @@ impl Hub {
                 .push(record);
         }
 
+        // Collect known agent ids for EventStore warmup before by_address is consumed.
+        let known_agent_ids: Vec<uuid::Uuid> = by_address
+            .values()
+            .flat_map(|records| records.iter().filter(|r| !r.released).map(|r| r.id))
+            .collect();
+
         let identities = DashMap::new();
         for (address, group) in by_address {
             // Prefer a canonical record with the newest activity. If only
@@ -133,6 +139,13 @@ impl Hub {
             cfg.tokens.clone(),
             cfg.proxies.clone(),
         )));
+
+        let events = crate::events::EventStore::with_store_and_warmup(
+            Arc::clone(&store),
+            &known_agent_ids,
+        )
+        .await;
+
         let state = Arc::new(AppState {
             cfg,
             store: Arc::clone(&store),
@@ -149,7 +162,7 @@ impl Hub {
             admin_secret,
             shutdown: CancellationToken::new(),
             started_at,
-            events: crate::events::EventStore::with_store(Arc::clone(&store)),
+            events,
         });
 
         tokio::spawn(net::heartbeat::run(state.clone()));

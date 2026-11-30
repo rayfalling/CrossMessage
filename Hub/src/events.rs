@@ -65,6 +65,41 @@ impl EventStore {
         Arc::new(Self { buckets: DashMap::new(), store: Some(store) })
     }
 
+    /// Create with store and warm the ring buffer from persisted events.
+    /// Loads the most recent MAX_EVENTS events per agent at startup.
+    pub async fn with_store_and_warmup(
+        store: Arc<crate::store::Store>,
+        agent_ids: &[Uuid],
+    ) -> Arc<Self> {
+        let es = Arc::new(Self { buckets: DashMap::new(), store: Some(Arc::clone(&store)) });
+        for &agent_id in agent_ids {
+            match store.events_since(agent_id, 0, MAX_EVENTS).await {
+                Ok(events) if !events.is_empty() => {
+                    let binding = es
+                        .buckets
+                        .entry(agent_id)
+                        .or_insert_with(|| std::sync::Mutex::new(Bucket::new()));
+                    let mut bucket = binding.lock().unwrap();
+                    // Find max seq to avoid re-assigning.
+                    let max_seq = events.iter().map(|e| e.seq).max().unwrap_or(0);
+                    for ev in events {
+                        if bucket.ring.len() >= MAX_EVENTS {
+                            bucket.ring.pop_front();
+                        }
+                        bucket.ring.push_back(ev);
+                    }
+                    // Advance next_seq past the highest persisted seq.
+                    if max_seq >= bucket.next_seq {
+                        bucket.next_seq = max_seq + 1;
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => tracing::warn!(%err, %agent_id, "event warmup failed"),
+            }
+        }
+        es
+    }
+
     pub fn push(
         &self,
         agent_id: Uuid,
