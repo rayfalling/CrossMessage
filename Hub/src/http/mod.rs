@@ -41,6 +41,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/lookup", get(agents::lookup))
         .route("/api/create", post(proxy_admin::create))
         .route("/api/launches/{launch_id}/stop", post(proxy_admin::stop))
+        .route("/api/launches/{launch_id}/input", post(proxy_admin::input))
         .route("/api/agents/{agent_id}/wake", post(proxy_admin::wake))
         .merge(admin_routes)
         .route("/ws", get(ws_handler))

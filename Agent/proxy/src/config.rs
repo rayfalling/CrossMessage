@@ -237,6 +237,9 @@ pub struct HarnessConfig {
     pub max_runtime_ms: Option<u64>,
     #[serde(default = "default_harness_launches")]
     pub max_launches: usize,
+    /// Spawn with a PTY so Hub operator input can be injected into stdin.
+    #[serde(default)]
+    pub pty: bool,
     #[serde(default)]
     pub params: HashMap<String, ParamSpec>,
     /// MCP server executable written into the per-launch config

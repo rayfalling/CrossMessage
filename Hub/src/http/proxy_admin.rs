@@ -161,6 +161,7 @@ pub async fn create(
             "name": name,
             "rooms": rooms,
         })),
+        text: None,
     };
     if !state.proxies.send(proxy.proxy_id, &frame) {
         state.proxies.remove_launch(launch_id);
@@ -206,6 +207,7 @@ pub async fn stop(
         session_secret: None,
         session: None,
         agent: None,
+        text: None,
     };
     if !state.proxies.send(launch.proxy_id, &frame) {
         return error_response(&HubError::ProxyOffline);
@@ -283,6 +285,7 @@ pub async fn wake(
             "id": agent_id,
             "rooms": launch.rooms,
         })),
+        text: None,
     };
     if !state.proxies.send(launch.proxy_id, &frame) {
         state
@@ -296,4 +299,49 @@ pub async fn wake(
         "launch_id": launch.launch_id,
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InputRequest {
+    pub text: String,
+}
+
+/// `POST /api/launches/:launch_id/input` — inject text into a PTY-backed launch.
+/// Requires leader token. The proxy rejects if the harness was not started with `pty = true`.
+pub async fn input(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(launch_id): Path<Uuid>,
+    Json(request): Json<InputRequest>,
+) -> Response {
+    if let Err(err) = require_leader(&state, &headers).await {
+        return error_response(&err);
+    }
+    if request.text.is_empty() {
+        return error_response(&HubError::InvalidFrame("text must not be empty".to_string()));
+    }
+    let Some(launch) = state.proxies.get_launch(launch_id) else {
+        return error_response(&HubError::UnknownAgent(launch_id.to_string()));
+    };
+    let frame = HubProxyFrame::ProxyCmd {
+        request_id: Uuid::now_v7(),
+        command: "input".to_string(),
+        launch_id,
+        harness: None,
+        template: None,
+        cwd: None,
+        prompt: None,
+        params: HashMap::new(),
+        rooms: Vec::new(),
+        room: None,
+        token: None,
+        session_secret: None,
+        session: None,
+        agent: None,
+        text: Some(request.text),
+    };
+    if !state.proxies.send(launch.proxy_id, &frame) {
+        return error_response(&HubError::ProxyOffline);
+    }
+    Json(serde_json::json!({"accepted": true, "launch_id": launch_id})).into_response()
 }

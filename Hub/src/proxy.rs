@@ -122,6 +122,8 @@ pub enum HubProxyFrame {
         session: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         agent: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
     },
 }
 

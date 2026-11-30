@@ -98,6 +98,8 @@ pub enum CommandKind {
     Create,
     Stop,
     Wake,
+    /// Write text into the PTY stdin of a running launch.
+    Input,
 }
 
 /// A `proxy_cmd` frame. Control commands are Hub-generated only; peer message
@@ -119,6 +121,9 @@ pub struct ProxyCommand {
     pub params: HashMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rooms: Vec<String>,
+    /// Text to write into the PTY stdin; only used with `command: input`.
+    #[serde(default, deserialize_with = "deserialize_null_default")]
+    pub text: String,
     /// Per-launch child token (`cm2_...`). Omitted on wake, which reuses the
     /// token recorded at create time.
     #[serde(default, deserialize_with = "deserialize_null_default")]
