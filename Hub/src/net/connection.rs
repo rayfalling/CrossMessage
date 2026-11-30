@@ -1149,7 +1149,15 @@ async fn handle_rename(
         if let Some(existing) = state.identities.get(&address).map(|entry| *entry)
             && existing != entry.id
         {
-            Err(HubError::NameTaken(address.clone()))
+            // Allow takeover if the occupant is offline (not in the live registry).
+            // This lets a session reconnect to its own address after a disconnect
+            // even if the Hub still holds the stale identity entry.
+            if state.registry.get(existing).is_some() {
+                Err(HubError::NameTaken(address.clone()))
+            } else {
+                state.identities.insert(address.clone(), entry.id);
+                Ok(())
+            }
         } else {
             state.identities.remove(&previous_address);
             state.identities.insert(address.clone(), entry.id);
