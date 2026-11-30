@@ -844,6 +844,136 @@ function startPolling() {
   refreshTimer = setInterval(poll, REFRESH_MS);
 }
 
+// ── Usage 聚合 ────────────────────────────────────────────────────────
+let usageByTurn = []; // [{turn, input, output, cacheRead, cacheWrite, model}]
+
+function accumulateUsage(ev) {
+  if (ev.kind !== 'usage.reported') return;
+  const d = ev.data || {};
+  usageByTurn.push({
+    turn: usageByTurn.length + 1,
+    input: d.input_tokens || 0,
+    output: d.output_tokens || 0,
+    cacheRead: d.cache_read_tokens || 0,
+    cacheWrite: d.cache_write_tokens || 0,
+    model: d.model || '—',
+    ts: ev.ts,
+  });
+}
+
+function computeUsageTotals() {
+  const totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, turns: usageByTurn.length };
+  for (const u of usageByTurn) {
+    totals.input += u.input;
+    totals.output += u.output;
+    totals.cacheRead += u.cacheRead;
+    totals.cacheWrite += u.cacheWrite;
+  }
+  const denom = totals.input + totals.cacheRead;
+  totals.hitRate = denom > 0 ? (totals.cacheRead / denom * 100) : null;
+  totals.model = usageByTurn.length ? usageByTurn[usageByTurn.length - 1].model : '—';
+  return totals;
+}
+
+function renderUsagePanel() {
+  const view = document.getElementById('view');
+  if (!view) return;
+  if (!usageByTurn.length) {
+    view.innerHTML = '<div style="color:var(--text-dim);font-size:13px;padding:20px;">尚无 usage 事件 — 等待 agent 上报 token 用量...</div>';
+    return;
+  }
+  const t = computeUsageTotals();
+  const hitColor = t.hitRate === null ? 'var(--text-muted)'
+    : t.hitRate >= 80 ? 'var(--green-bright)'
+    : t.hitRate >= 50 ? 'var(--yellow-bright)'
+    : 'var(--red-bright)';
+
+  // Sparklines (last 20 turns)
+  const recent = usageByTurn.slice(-20);
+  const maxIn = Math.max(...recent.map(u => u.input), 1);
+  const maxOut = Math.max(...recent.map(u => u.output), 1);
+  const maxCache = Math.max(...recent.map(u => u.cacheRead), 1);
+
+  function sparkBars(vals, maxVal, color) {
+    return vals.map(v => {
+      const h = Math.max(2, Math.round((v / maxVal) * 36));
+      return `<div class="bar" style="height:${h}px;background:${color};border-radius:1px 1px 0 0;" title="${v.toLocaleString()}"></div>`;
+    }).join('');
+  }
+
+  view.innerHTML = `
+    <div style="padding:16px 0;">
+      <div class="usage-grid">
+        <div class="usage-card">
+          <div class="label">Model</div>
+          <div class="value" style="font-size:14px;">${esc(t.model)}</div>
+        </div>
+        <div class="usage-card">
+          <div class="label">Turns</div>
+          <div class="value">${t.turns}</div>
+        </div>
+        <div class="usage-card">
+          <div class="label">Input Tokens</div>
+          <div class="value">${fmt(t.input)}</div>
+          <div class="sub">total</div>
+        </div>
+        <div class="usage-card">
+          <div class="label">Output Tokens</div>
+          <div class="value">${fmt(t.output)}</div>
+          <div class="sub">total</div>
+        </div>
+        <div class="usage-card">
+          <div class="label">Cache Read</div>
+          <div class="value" style="color:var(--cyan-bright)">${fmt(t.cacheRead)}</div>
+          <div class="sub">tokens</div>
+        </div>
+        <div class="usage-card">
+          <div class="label">Cache Hit Rate</div>
+          <div class="value" style="color:${hitColor}">${t.hitRate !== null ? t.hitRate.toFixed(1) + '%' : '—'}</div>
+          <div class="sub">read / (input + read)</div>
+        </div>
+      </div>
+
+      <div style="margin-top:8px;">
+        <div style="font-size:11px;color:var(--text-dim);margin-bottom:6px;">Input tokens per turn (last ${recent.length})</div>
+        <div class="spark">${sparkBars(recent.map(u=>u.input), maxIn, 'var(--blue-bright)')}</div>
+      </div>
+      <div style="margin-top:12px;">
+        <div style="font-size:11px;color:var(--text-dim);margin-bottom:6px;">Output tokens per turn</div>
+        <div class="spark">${sparkBars(recent.map(u=>u.output), maxOut, 'var(--accent-bright)')}</div>
+      </div>
+      <div style="margin-top:12px;">
+        <div style="font-size:11px;color:var(--text-dim);margin-bottom:6px;">Cache read tokens per turn</div>
+        <div class="spark">${sparkBars(recent.map(u=>u.cacheRead), maxCache, 'var(--cyan-bright)')}</div>
+      </div>
+
+      <div style="margin-top:16px;font-size:11px;color:var(--text-dim);">
+        Per-turn detail (last ${Math.min(usageByTurn.length, 50)})
+      </div>
+      <table style="width:100%;border-collapse:collapse;margin-top:6px;font-size:12px;">
+        <thead>
+          <tr style="color:var(--text-dim);border-bottom:1px solid var(--border);">
+            <th style="text-align:left;padding:4px 8px;">Turn</th>
+            <th style="text-align:right;padding:4px 8px;">Input</th>
+            <th style="text-align:right;padding:4px 8px;">Output</th>
+            <th style="text-align:right;padding:4px 8px;">Cache R</th>
+            <th style="text-align:right;padding:4px 8px;">Cache W</th>
+          </tr>
+        </thead>
+        <tbody>
+          ${usageByTurn.slice(-50).reverse().map(u => `
+            <tr style="border-bottom:1px solid var(--border-soft);">
+              <td style="padding:4px 8px;color:var(--text-muted);">${u.turn}</td>
+              <td style="padding:4px 8px;text-align:right;color:var(--blue-bright);font-variant-numeric:tabular-nums;">${fmt(u.input)}</td>
+              <td style="padding:4px 8px;text-align:right;color:var(--accent-bright);font-variant-numeric:tabular-nums;">${fmt(u.output)}</td>
+              <td style="padding:4px 8px;text-align:right;color:var(--cyan-bright);font-variant-numeric:tabular-nums;">${fmt(u.cacheRead)}</td>
+              <td style="padding:4px 8px;text-align:right;color:var(--text-muted);font-variant-numeric:tabular-nums;">${fmt(u.cacheWrite)}</td>
+            </tr>`).join('')}
+        </tbody>
+      </table>
+    </div>`;
+}
+
 // ── SSE Timeline ─────────────────────────────────────────────────────
 let sseSource = null;
 let timelineEvents = [];
@@ -851,6 +981,7 @@ let timelineEvents = [];
 function connectSSE(agentId) {
   if (sseSource) { sseSource.close(); sseSource = null; }
   timelineEvents = [];
+  usageByTurn = [];
   renderTimeline();
 
   const url = `/api/agents/${agentId}/events?after=0&token=${encodeURIComponent(token)}`;
@@ -860,6 +991,7 @@ function connectSSE(agentId) {
       const ev = JSON.parse(e.data);
       timelineEvents.push(ev);
       if (timelineEvents.length > 2000) timelineEvents.shift();
+      accumulateUsage(ev);
       appendTimelineRow(ev);
     } catch {}
   };
@@ -964,8 +1096,11 @@ document.querySelectorAll('.tab').forEach(t => {
   t.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
-    if (t.textContent.startsWith('Timeline') && selectedAgentId) {
+    const label = t.textContent.trim();
+    if (label.startsWith('Timeline') && selectedAgentId) {
       connectSSE(selectedAgentId);
+    } else if (label.startsWith('Usage')) {
+      renderUsagePanel();
     }
   });
 });
