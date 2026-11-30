@@ -1,0 +1,65 @@
+# CrossMessage machine proxy — Linux deployment example.
+# Install as /etc/crossmessage/proxy.toml, owned by the service user, mode 0600.
+# The proxy refuses a config that is group/other-readable.
+# Replace every REPLACE_* value and adjust harness paths for the machine.
+
+[proxy]
+# The Hub must be reachable from this machine. Hub TLS is terminated outside.
+hub = "ws://127.0.0.1:8787"
+# Issued by: cmctl proxy issue <hex-machine-code> --name <name>
+token = "cmp_REPLACE_ME"
+machine = "linux-01"
+name = "runner-1"
+# Must match the machine_code used by `cmctl proxy issue`.
+# Empty derives a fingerprint (logged at startup), but an explicit value is
+# easier to keep in sync with the Hub configuration.
+machine_code = "REPLACE_WITH_THE_SAME_HEX_MACHINE_CODE"
+
+state_dir = "/var/lib/crossmessage/proxy"
+log_dir = "/var/log/crossmessage/proxy"
+
+max_launches = 4
+max_launch_records = 1024
+reconnect_min_ms = 500
+reconnect_max_ms = 30000
+stop_grace_ms = 5000
+max_log_bytes = 65536
+
+# --- Claude Code -------------------------------------------------------------
+# Headless Claude Code denies MCP tools unless they are explicitly allowed.
+# Running as root also rejects --dangerously-skip-permissions, so list the
+# CrossMessage tools you intend to use.
+[[harness]]
+name = "claude-code"
+program = "/usr/local/bin/claude"
+argv = ["-p", "{prompt}", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
+resume_argv = ["--resume", "{session}", "-p", "Continue.", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
+config_mode = "claude-mcp-config"
+default_cwd = "/srv/jobs"
+env_allow = ["PATH", "HOME", "LANG"]
+max_runtime_ms = 3600000
+max_launches = 2
+mcp_command = "uv"
+# Adjust to the checkout/install location of Agent/claude on this machine.
+mcp_args = ["run", "--directory", "/opt/crossmessage/Agent/claude", "crossmessage-mcp"]
+mcp_server_name = "crossmessage"
+
+[harness.params.prompt]
+required = true
+max_len = 8192
+
+# --- DeepSeek Harness --------------------------------------------------------
+[[harness]]
+name = "dsh"
+program = "/usr/local/bin/dsh"
+argv = ["headless", "--prompt", "{prompt}"]
+resume_argv = ["headless", "--resume", "{session}"]
+config_mode = "dsh-env"
+default_cwd = "/srv/jobs"
+env_allow = ["PATH", "HOME", "LANG"]
+max_runtime_ms = 3600000
+max_launches = 2
+
+[harness.params.prompt]
+required = true
+max_len = 8192

@@ -1,0 +1,25 @@
+# CrossMessage Hub — Windows deployment example.
+# Install as C:\ProgramData\CrossMessage\hub.toml, ACL-restricted to the
+# service account. Replace the pepper and token placeholders.
+
+[server]
+bind = "0.0.0.0:8787"
+data_dir = "C:/ProgramData/CrossMessage/hub/data"
+state_dir = "C:/ProgramData/CrossMessage/hub/state"
+
+[auth]
+trust = "credential"
+pepper = "REPLACE_WITH_AT_LEAST_16_RANDOM_CHARS"
+
+# shared mode instead:
+# trust = "shared"
+# token = "REPLACE_WITH_A_LONG_RANDOM_TOKEN"
+
+[limits]
+create_rate_limit_ms = 300000
+
+[retention]
+inbox_ttl_ms = 604800000
+max_inbox_per_agent = 10000
+room_history_max = 10000
+file_ttl_ms = 2592000000

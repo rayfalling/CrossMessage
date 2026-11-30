@@ -1,0 +1,45 @@
+[Unit]
+Description=CrossMessage machine proxy
+Documentation=https://github.com/rayfalling/CrossMessage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=crossmessage
+Group=crossmessage
+# Harness programs and adapter tools often use HOME for config/cache.
+Environment=HOME=/var/lib/crossmessage
+Environment=RUST_LOG=info
+WorkingDirectory=/var/lib/crossmessage
+ExecStart=/opt/crossmessage/bin/cm-proxy --config /etc/crossmessage/proxy.toml
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+# Stop child sessions together with the proxy. Remove this line if children
+# must survive a proxy restart (and accept the orphan-process trade-off).
+KillMode=control-group
+UMask=0077
+
+StateDirectory=crossmessage
+StateDirectoryMode=0750
+
+# The proxy writes state, child logs, and launched workspaces.
+# Add every workspace root that may be launched into.
+ReadWritePaths=/var/lib/crossmessage /var/log/crossmessage /srv/jobs
+
+# Hardening. ProtectHome=true is safe only because HOME is under /var/lib;
+# switch to ProtectHome=read-only or false if a harness needs /home data.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+LockPersonality=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

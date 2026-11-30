@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
+  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  CrossMessage machine proxy LaunchDaemon.
+  Install as /Library/LaunchDaemons/com.crossmessage.proxy.plist,
+  owned by root:wheel and mode 0644.
+
+  The proxy launches child harness processes. Give the service account access to
+  the configured workspace roots and harness install directories. launchd
+  stops the job's process group by default; leave AbandonProcessGroup unset so
+  created sessions do not survive a proxy stop.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.crossmessage.proxy</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/local/opt/crossmessage/bin/cm-proxy</string>
+    <string>--config</string>
+    <string>/usr/local/etc/crossmessage/proxy.toml</string>
+  </array>
+
+  <key>UserName</key>
+  <string>crossmessage</string>
+  <key>WorkingDirectory</key>
+  <string>/usr/local/var/crossmessage</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>10</integer>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>Umask</key>
+  <integer>63</integer>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>RUST_LOG</key>
+    <string>info</string>
+    <key>HOME</key>
+    <string>/usr/local/var/crossmessage</string>
+    <key>PATH</key>
+    <string>/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin</string>
+  </dict>
+
+  <key>StandardOutPath</key>
+  <string>/usr/local/var/log/crossmessage/proxy.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>/usr/local/var/log/crossmessage/proxy.err.log</string>
+
+  <key>HardResourceLimits</key>
+  <dict>
+    <key>NumberOfFiles</key>
+    <integer>65536</integer>
+  </dict>
+</dict>
+</plist>

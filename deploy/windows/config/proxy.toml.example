@@ -1,0 +1,59 @@
+# CrossMessage machine proxy — Windows deployment example.
+# Install as C:\ProgramData\CrossMessage\proxy.toml, ACL-restricted to the
+# service account. Replace every REPLACE_* value and adjust harness paths.
+#
+# The proxy executes `program` directly (no shell). Use .exe programs where
+# possible. DSH ships as a .ps1/.cmd on Windows; the example below wraps it
+# with powershell.exe, which is operator-visible and must be treated as a shell.
+
+[proxy]
+hub = "ws://127.0.0.1:8787"
+token = "cmp_REPLACE_ME"
+machine = "workstation-01"
+name = "runner-1"
+machine_code = "REPLACE_WITH_THE_SAME_HEX_MACHINE_CODE"
+
+state_dir = "C:/ProgramData/CrossMessage/proxy/state"
+log_dir = "C:/ProgramData/CrossMessage/proxy/logs"
+
+max_launches = 4
+max_launch_records = 1024
+reconnect_min_ms = 500
+reconnect_max_ms = 30000
+stop_grace_ms = 5000
+max_log_bytes = 65536
+
+# --- Claude Code -------------------------------------------------------------
+[[harness]]
+name = "claude-code"
+program = "C:/Users/crossmessage/.local/bin/claude.exe"
+argv = ["-p", "{prompt}", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
+resume_argv = ["--resume", "{session}", "-p", "Continue.", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
+config_mode = "claude-mcp-config"
+default_cwd = "C:/Jobs"
+env_allow = ["PATH", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SystemRoot", "ComSpec", "PATHEXT", "LANG"]
+max_runtime_ms = 3600000
+max_launches = 2
+mcp_command = "C:/Users/crossmessage/.local/bin/uv.exe"
+mcp_args = ["run", "--directory", "C:/opt/CrossMessage/Agent/claude", "crossmessage-mcp"]
+mcp_server_name = "crossmessage"
+
+[harness.params.prompt]
+required = true
+max_len = 8192
+
+# --- DeepSeek Harness --------------------------------------------------------
+[[harness]]
+name = "dsh"
+program = "C:/Windows/System32/WindowsPowerShell/v1.0/powershell.exe"
+argv = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/Users/crossmessage/AppData/Roaming/npm/dsh.ps1", "headless", "--prompt", "{prompt}"]
+resume_argv = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "C:/Users/crossmessage/AppData/Roaming/npm/dsh.ps1", "headless", "--resume", "{session}"]
+config_mode = "dsh-env"
+default_cwd = "C:/Jobs"
+env_allow = ["PATH", "USERPROFILE", "HOME", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SystemRoot", "ComSpec", "PATHEXT", "LANG"]
+max_runtime_ms = 3600000
+max_launches = 2
+
+[harness.params.prompt]
+required = true
+max_len = 8192

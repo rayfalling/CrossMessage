@@ -1,0 +1,37 @@
+<!--
+  WinSW wrapper for the CrossMessage machine proxy.
+
+  Usage:
+    1. Download WinSW v3 x64 and copy it next to this file as
+       cm-proxy-service.exe (the XML base name must match the exe name).
+    2. Install this file as cm-proxy-service.xml in the same directory.
+    3. Run:  .\cm-proxy-service.exe install
+    4. Start: .\cm-proxy-service.exe start
+
+  The proxy launches child harness processes. A dedicated service account with
+  access to C:\ProgramData\CrossMessage, C:\Jobs, and the harness install
+  directories is strongly preferred over LocalSystem; see README.md.
+-->
+<service>
+  <id>crossmessage-proxy</id>
+  <name>CrossMessage Proxy</name>
+  <description>CrossMessage machine proxy — create, wake, and stop agent sessions</description>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+
+  <executable>%BASE%\cm-proxy.exe</executable>
+  <arguments>--config "C:\ProgramData\CrossMessage\proxy.toml"</arguments>
+  <workingdirectory>C:\ProgramData\CrossMessage</workingdirectory>
+
+  <logpath>C:\ProgramData\CrossMessage\logs\proxy</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10485760</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+
+  <env name="RUST_LOG" value="info"/>
+  <env name="HOME" value="C:\ProgramData\CrossMessage\home"/>
+  <env name="USERPROFILE" value="C:\ProgramData\CrossMessage\home"/>
+  <onfailure action="restart" delay="10 sec"/>
+  <stoptimeout>30 sec</stoptimeout>
+</service>

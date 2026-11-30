@@ -1,0 +1,3 @@
+# Creates the CrossMessage service account.
+# Install as /etc/sysusers.d/crossmessage.conf, then run systemd-sysusers.
+u crossmessage - "CrossMessage service" /var/lib/crossmessage /usr/sbin/nologin

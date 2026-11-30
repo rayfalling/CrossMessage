@@ -1,0 +1,37 @@
+# CrossMessage Hub — Linux deployment example.
+# Install as /etc/crossmessage/hub.toml, owned by the service user, mode 0600.
+# Replace the pepper and any token placeholders before starting the Hub.
+
+[server]
+# Bind to a LAN/VPN address or 0.0.0.0 if remote agents must reach this Hub.
+# Put a TLS terminator in front of it if the network is not trusted.
+bind = "0.0.0.0:8787"
+data_dir = "/var/lib/crossmessage/hub/data"
+state_dir = "/var/lib/crossmessage/hub/state"
+
+[auth]
+# credential = role tokens issued by `cmctl token issue`.
+# shared     = one global token; every connection is a leader (trusted LAN).
+trust = "credential"
+pepper = "REPLACE_WITH_AT_LEAST_16_RANDOM_CHARS"
+
+# shared mode instead:
+# trust = "shared"
+# token = "REPLACE_WITH_A_LONG_RANDOM_TOKEN"
+
+# Role and proxy tokens are appended by cmctl; do not edit by hand.
+# [[auth.tokens]]
+# id = "0192f3a4-9999-7abc-8def-0123456789ab"
+# role = "leader"
+# hmac_sha256 = "<64 lowercase hex>"
+# revoked = false
+
+[limits]
+# Keep the default 5-minute automatic-create rate limit in production.
+create_rate_limit_ms = 300000
+
+[retention]
+inbox_ttl_ms = 604800000
+max_inbox_per_agent = 10000
+room_history_max = 10000
+file_ttl_ms = 2592000000

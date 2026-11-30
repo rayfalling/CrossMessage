@@ -1,0 +1,35 @@
+<!--
+  WinSW wrapper for the CrossMessage Hub.
+
+  Usage:
+    1. Download WinSW v3 x64 and copy it next to this file as
+       cm-hub-service.exe (the XML base name must match the exe name).
+    2. Install this file as cm-hub-service.xml in the same directory.
+    3. Run:  .\cm-hub-service.exe install
+    4. Start: .\cm-hub-service.exe start
+
+  The service runs as LocalSystem by default. For production, use a dedicated
+  account with "Log on as a service" and grant it access to
+  C:\ProgramData\CrossMessage and the log directory; see README.md.
+-->
+<service>
+  <id>crossmessage-hub</id>
+  <name>CrossMessage Hub</name>
+  <description>CrossMessage Hub — cross-machine messaging bus for AI coding agents</description>
+  <startmode>Automatic</startmode>
+  <delayedAutoStart>true</delayedAutoStart>
+
+  <executable>%BASE%\cm-hub.exe</executable>
+  <arguments>--config "C:\ProgramData\CrossMessage\hub.toml"</arguments>
+  <workingdirectory>C:\ProgramData\CrossMessage</workingdirectory>
+
+  <logpath>C:\ProgramData\CrossMessage\logs\hub</logpath>
+  <log mode="roll-by-size">
+    <sizeThreshold>10485760</sizeThreshold>
+    <keepFiles>8</keepFiles>
+  </log>
+
+  <env name="RUST_LOG" value="crossmessage_hub=info,info"/>
+  <onfailure action="restart" delay="5 sec"/>
+  <stoptimeout>15 sec</stoptimeout>
+</service>
