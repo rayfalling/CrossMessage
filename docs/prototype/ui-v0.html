@@ -707,6 +707,9 @@ function renderAgentDetail() {
   renderAgentHead(agent, launch);
   renderInspector(agent, launch);
   renderInputPanel(agent, launch);
+
+  // Connect SSE for timeline when an agent is selected
+  if (agent) connectSSE(agent.id);
 }
 
 function renderAgentHead(agent, launch) {
@@ -841,11 +844,129 @@ function startPolling() {
   refreshTimer = setInterval(poll, REFRESH_MS);
 }
 
-// ── Tab 切换 (静态，P1 接入事件流) ───────────────────────────────────
+// ── SSE Timeline ─────────────────────────────────────────────────────
+let sseSource = null;
+let timelineEvents = [];
+
+function connectSSE(agentId) {
+  if (sseSource) { sseSource.close(); sseSource = null; }
+  timelineEvents = [];
+  renderTimeline();
+
+  const url = `/api/agents/${agentId}/events?after=0&token=${encodeURIComponent(token)}`;
+  const src = new EventSource(url);
+  src.onmessage = (e) => {
+    try {
+      const ev = JSON.parse(e.data);
+      timelineEvents.push(ev);
+      if (timelineEvents.length > 2000) timelineEvents.shift();
+      appendTimelineRow(ev);
+    } catch {}
+  };
+  src.onerror = () => {};
+  sseSource = src;
+}
+
+function renderTimeline() {
+  const view = document.getElementById('view');
+  if (!view) return;
+  if (!timelineEvents.length) {
+    view.innerHTML = '<div style="color:var(--text-dim);font-size:13px;padding:20px;">尚无事件 — 等待 agent 活动...</div>';
+    return;
+  }
+  view.innerHTML = timelineEvents.map(ev => timelineRow(ev)).join('');
+  view.scrollTop = view.scrollHeight;
+}
+
+function appendTimelineRow(ev) {
+  const view = document.getElementById('view');
+  if (!view) return;
+  // Remove empty placeholder
+  const ph = view.querySelector('[data-placeholder]');
+  if (ph) ph.remove();
+  const div = document.createElement('div');
+  div.className = 'timeline-item';
+  div.innerHTML = timelineRowInner(ev);
+  view.appendChild(div);
+  // Auto-scroll if near bottom
+  if (view.scrollHeight - view.scrollTop - view.clientHeight < 100) {
+    view.scrollTop = view.scrollHeight;
+  }
+}
+
+function timelineRow(ev) {
+  return `<div class="timeline-item">${timelineRowInner(ev)}</div>`;
+}
+
+function timelineRowInner(ev) {
+  const ts = fmtTs(ev.ts);
+  const kindClass = kindCss(ev.kind);
+  const obj = timelineObj(ev);
+  const summary = timelineSummary(ev);
+  return `<span class="ts">${ts}</span><span class="kind ${kindClass}">${esc(ev.kind)}</span><span class="obj">${esc(obj)}</span><span class="summary">${summary}</span>`;
+}
+
+function kindCss(kind) {
+  if (!kind) return '';
+  if (kind.startsWith('agent.')) return 'conn';
+  if (kind.startsWith('turn.')) return 'turn';
+  if (kind.startsWith('tool.')) return 'tool';
+  if (kind.startsWith('usage.') || kind === 'cache.hit') return 'usage';
+  if (kind.startsWith('subagent.')) return 'subagent';
+  if (kind.startsWith('task.')) return 'task';
+  if (kind.startsWith('launch.')) return 'launch';
+  if (kind === 'error') return 'error';
+  if (kind.startsWith('operator.')) return 'operator';
+  return '';
+}
+
+function timelineObj(ev) {
+  const d = ev.data || {};
+  if (ev.kind === 'tool.started' || ev.kind === 'tool.completed' || ev.kind === 'tool.failed') return d.tool || '';
+  if (ev.kind.startsWith('turn.')) return d.turn ? `turn ${d.turn}` : '';
+  if (ev.kind.startsWith('usage.')) return d.model || '';
+  if (ev.kind.startsWith('subagent.')) return d.agent_type || '';
+  if (ev.kind.startsWith('task.')) return d.kind || d.task_id || '';
+  if (ev.kind.startsWith('launch.')) return 'proxy';
+  return ev.source || '';
+}
+
+function timelineSummary(ev) {
+  const d = ev.data || {};
+  switch (ev.kind) {
+    case 'agent.connected': return `role=${esc(d.role||'')} · ${esc(d.address||'')}`;
+    case 'agent.disconnected': return `${esc(d.address||'')}`;
+    case 'tool.completed': return `<span class="ok">ok</span> · ${d.duration_ms != null ? d.duration_ms+'ms' : ''}`;
+    case 'tool.failed': return `<span class="fail">failed</span> · ${esc(d.error||'')}`;
+    case 'tool.started': return esc(typeof d.args === 'string' ? d.args.slice(0,80) : JSON.stringify(d.args||'').slice(0,80));
+    case 'turn.started': return esc((d.prompt||'').slice(0,80));
+    case 'turn.completed': return `${esc(d.stop_reason||'')} · ${d.duration_ms != null ? d.duration_ms+'ms' : ''}`;
+    case 'usage.reported': return `in ${fmt(d.input_tokens)} · out ${fmt(d.output_tokens)} · cache ${fmt(d.cache_read_tokens)}`;
+    case 'subagent.started': return `child ${esc(d.child_session||'').slice(0,8)} · depth ${d.depth??''}`;
+    case 'task.started': return esc(d.detail||'');
+    case 'task.completed': return `<span class="ok">ok</span> · ${d.duration_ms != null ? d.duration_ms+'ms' : ''}`;
+    case 'error': return `<span class="fail">${esc(d.code||'')}</span> · ${esc(d.message||'')}`;
+    case 'operator.input': return esc((d.text||'').slice(0,60));
+    default: return esc(JSON.stringify(d).slice(0,80));
+  }
+}
+
+function fmtTs(ms) {
+  if (!ms) return '—';
+  const d = new Date(ms);
+  return d.toTimeString().slice(0,8) + '.' + String(d.getMilliseconds()).padStart(3,'0');
+}
+
+function fmt(n) { return n != null ? Number(n).toLocaleString() : '—'; }
+
+// ── Tab 切换 ─────────────────────────────────────────────────────────
 document.querySelectorAll('.tab').forEach(t => {
   t.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
+    if (t.textContent.startsWith('Timeline') && selectedAgentId) {
+      connectSSE(selectedAgentId);
+    }
   });
 });
 

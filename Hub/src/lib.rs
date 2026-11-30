@@ -7,6 +7,7 @@
 pub mod auth;
 pub mod config;
 pub mod error;
+pub mod events;
 pub mod files;
 pub mod http;
 pub mod net;
@@ -61,6 +62,8 @@ pub struct AppState {
     pub admin_secret: String,
     pub shutdown: CancellationToken,
     pub started_at: Instant,
+    /// In-memory agent event ring buffers with SSE broadcast.
+    pub events: Arc<crate::events::EventStore>,
 }
 
 pub struct Hub {
@@ -146,6 +149,7 @@ impl Hub {
             admin_secret,
             shutdown: CancellationToken::new(),
             started_at,
+            events: crate::events::EventStore::new(),
         });
 
         tokio::spawn(net::heartbeat::run(state.clone()));
