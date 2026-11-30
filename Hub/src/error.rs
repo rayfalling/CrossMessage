@@ -16,6 +16,15 @@ pub enum ErrorCode {
     RateLimited,
     UnsupportedCodec,
     ProtocolMismatch,
+    AddressInUse,
+    SessionMismatch,
+    NotLeader,
+    TokenRevoked,
+    Kicked,
+    NotWakeable,
+    WorkspaceConflict,
+    ProxyOffline,
+    HarnessUnsupported,
     CredentialMismatch,
     CredentialExpired,
     CredentialRevoked,
@@ -41,6 +50,15 @@ impl ErrorCode {
             ErrorCode::RateLimited => "rate_limited",
             ErrorCode::UnsupportedCodec => "unsupported_codec",
             ErrorCode::ProtocolMismatch => "protocol_mismatch",
+            ErrorCode::AddressInUse => "address_in_use",
+            ErrorCode::SessionMismatch => "session_mismatch",
+            ErrorCode::NotLeader => "not_leader",
+            ErrorCode::TokenRevoked => "token_revoked",
+            ErrorCode::Kicked => "kicked",
+            ErrorCode::NotWakeable => "not_wakeable",
+            ErrorCode::WorkspaceConflict => "workspace_conflict",
+            ErrorCode::ProxyOffline => "proxy_offline",
+            ErrorCode::HarnessUnsupported => "harness_unsupported",
             ErrorCode::CredentialMismatch => "credential_mismatch",
             ErrorCode::CredentialExpired => "credential_expired",
             ErrorCode::CredentialRevoked => "credential_revoked",
@@ -76,6 +94,24 @@ pub enum HubError {
     UnsupportedCodec,
     #[error("protocol mismatch")]
     ProtocolMismatch,
+    #[error("address is bound to another session")]
+    AddressInUse,
+    #[error("session does not match the bound address")]
+    SessionMismatch,
+    #[error("leader role required")]
+    NotLeader,
+    #[error("token revoked")]
+    TokenRevoked,
+    #[error("kicked by the operator")]
+    Kicked,
+    #[error("agent is not wakeable")]
+    NotWakeable,
+    #[error("workspace role conflict")]
+    WorkspaceConflict,
+    #[error("proxy is offline")]
+    ProxyOffline,
+    #[error("harness is not supported by this proxy")]
+    HarnessUnsupported,
     #[error("credential does not match the claimed identity")]
     CredentialMismatch,
     #[error("credential expired")]
@@ -114,6 +150,15 @@ impl HubError {
             HubError::RateLimited => ErrorCode::RateLimited,
             HubError::UnsupportedCodec => ErrorCode::UnsupportedCodec,
             HubError::ProtocolMismatch => ErrorCode::ProtocolMismatch,
+            HubError::AddressInUse => ErrorCode::AddressInUse,
+            HubError::SessionMismatch => ErrorCode::SessionMismatch,
+            HubError::NotLeader => ErrorCode::NotLeader,
+            HubError::TokenRevoked => ErrorCode::TokenRevoked,
+            HubError::Kicked => ErrorCode::Kicked,
+            HubError::NotWakeable => ErrorCode::NotWakeable,
+            HubError::WorkspaceConflict => ErrorCode::WorkspaceConflict,
+            HubError::ProxyOffline => ErrorCode::ProxyOffline,
+            HubError::HarnessUnsupported => ErrorCode::HarnessUnsupported,
             HubError::CredentialMismatch => ErrorCode::CredentialMismatch,
             HubError::CredentialExpired => ErrorCode::CredentialExpired,
             HubError::CredentialRevoked => ErrorCode::CredentialRevoked,
@@ -151,6 +196,11 @@ impl HubError {
             HubError::UnknownAgent(_) | HubError::NotJoined(_) => 404,
             HubError::AmbiguousAgent(_) => 409,
             HubError::UnsupportedCodec | HubError::ProtocolMismatch => 400,
+            HubError::AddressInUse | HubError::WorkspaceConflict | HubError::ProxyOffline => 409,
+            HubError::SessionMismatch | HubError::TokenRevoked => 401,
+            HubError::NotLeader | HubError::Kicked => 403,
+            HubError::NotWakeable => 404,
+            HubError::HarnessUnsupported => 400,
             HubError::InvalidFrame(_) => 400,
             HubError::Internal(_) => 500,
         }

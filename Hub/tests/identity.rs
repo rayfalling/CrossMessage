@@ -1,328 +1,187 @@
 mod common;
 
-use std::time::Duration;
-
-use common::{Client, TestHub, connect_v2};
-use crossmessage_hub::auth::{AuthMode, Role, credential_hash, new_credential};
-use crossmessage_hub::config::StaticCredential;
-use crossmessage_hub::error::ErrorCode;
-use crossmessage_hub::protocol::{AgentInfo, ClientFrame, RenameStatus, ServerFrame};
-use serde_json::Value;
+use common::{TestHub, connect_v2_session};
+use crossmessage_hub::auth::{Role, TokenRecord, Trust, credential_hash};
+use crossmessage_hub::config::Config;
+use crossmessage_hub::protocol::RenameStatus;
+use crossmessage_hub::protocol::{ClientFrame, ServerFrame};
 use uuid::Uuid;
 
 const PEPPER: &str = "test-pepper-0123456789";
+const TOKEN: &str = "member-token-0123456789";
 
-fn agent(machine: &str, harness: &str, name: &str) -> AgentInfo {
-    AgentInfo {
-        machine: machine.to_string(),
-        harness: harness.to_string(),
-        name: name.to_string(),
-        id: None,
-        rooms: Vec::new(),
-        session: None,
-        cwd: None,
-        ip: None,
-        port: None,
-        caps: Vec::new(),
-    }
-}
-
-async fn admin_hub() -> (TestHub, String) {
-    let admin = new_credential();
-    let hub = TestHub::start_with(|cfg| {
-        cfg.auth_mode = AuthMode::PerAgent;
+async fn start_hub() -> TestHub {
+    TestHub::start_with(|cfg: &mut Config| {
+        cfg.trust = Trust::Credential;
         cfg.pepper = PEPPER.to_string();
-        cfg.enrollment = true;
-        cfg.static_credentials.push(StaticCredential {
-            address: "ops/admin/hub".to_string(),
-            role: Role::Admin,
-            hmac_sha256: credential_hash(PEPPER, &admin),
-            expires_at: None,
-        });
+        cfg.token.clear();
+        cfg.tokens = vec![TokenRecord {
+            id: Uuid::now_v7(),
+            role: Role::Member,
+            hmac_sha256: credential_hash(PEPPER, TOKEN),
+            revoked: false,
+        }];
     })
-    .await;
-    (hub, admin)
+    .await
 }
 
-async fn enroll(
-    hub: &TestHub,
-    admin: &str,
-    machine: &str,
-    harness: &str,
-    name: &str,
-) -> anyhow::Result<(Uuid, String)> {
-    let response = reqwest::Client::new()
-        .post(hub.url("/api/enroll"))
-        .bearer_auth(admin)
-        .json(&serde_json::json!({
-            "agent": agent(machine, harness, name),
-            "role": "agent",
-        }))
-        .send()
-        .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::CREATED);
-    let body: Value = response.json().await?;
-    Ok((
-        body["agent_id"].as_str().expect("agent_id").parse()?,
-        body["credential"].as_str().expect("credential").to_string(),
-    ))
-}
-
-async fn http_lookup(hub: &TestHub, token: &str, query: &str) -> anyhow::Result<Value> {
+async fn lookup(hub: &TestHub, query: &str) -> anyhow::Result<serde_json::Value> {
     let response = reqwest::Client::new()
         .get(hub.url(&format!("/api/lookup?{query}")))
-        .bearer_auth(token)
+        .bearer_auth(TOKEN)
         .send()
         .await?;
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     Ok(response.json().await?)
 }
 
-/// Skip the presence snapshot broadcast on connect; dispatch by frame type.
-async fn next_reply(client: &mut Client) -> anyhow::Result<ServerFrame> {
+async fn next_rename(client: &mut common::Client) -> anyhow::Result<ServerFrame> {
     loop {
         match client.next_frame().await? {
+            frame @ ServerFrame::RenameResult { .. } => return Ok(frame),
             ServerFrame::Presence { .. } | ServerFrame::Pong { .. } => continue,
-            frame => return Ok(frame),
+            other => panic!("expected rename_result, got {other:?}"),
         }
     }
 }
 
 #[tokio::test]
-async fn rename_preserves_id_and_reconnect() -> anyhow::Result<()> {
-    let (hub, admin) = admin_hub().await;
-    let (id, credential) = enroll(&hub, &admin, "m1", "cc", "bob").await?;
-    let (mut client, _) =
-        connect_v2(&hub, &credential, "m1", "cc", "bob", Some(id), &["json"]).await?;
+async fn rename_preserves_id_and_frees_the_old_address() -> anyhow::Result<()> {
+    let hub = start_hub().await;
+    let (mut client, _) = connect_v2_session(
+        &hub,
+        TOKEN,
+        "m1",
+        "cc",
+        "builder",
+        None,
+        Some("s1"),
+        None,
+        None,
+        &["json"],
+    )
+    .await?;
+    let id = client.id;
 
     client
         .send(&ClientFrame::Rename {
             request_id: Some("r-1".to_string()),
-            name: "builder".to_string(),
+            name: "builder-2".to_string(),
         })
         .await?;
-    match next_reply(&mut client).await? {
+    match next_rename(&mut client).await? {
         ServerFrame::RenameResult {
             status,
-            changed,
+            agent_id,
             address,
             previous_address,
             ..
         } => {
             assert_eq!(status, RenameStatus::Renamed);
-            assert!(changed);
-            assert_eq!(address, "m1/cc/builder");
-            assert_eq!(previous_address, "m1/cc/bob");
+            assert_eq!(agent_id, id);
+            assert_eq!(address, "m1/cc/builder-2");
+            assert_eq!(previous_address, "m1/cc/builder");
         }
-        other => panic!("expected rename result, got {other:?}"),
+        other => panic!("expected rename_result, got {other:?}"),
     }
-    drop(client);
-    tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // The stable id claim plus the same credential allows the reconnect with
-    // the new address.
-    let (reconnected, _) = connect_v2(
-        &hub,
-        &credential,
-        "m1",
-        "cc",
-        "builder",
-        Some(id),
-        &["json"],
-    )
-    .await?;
-    assert_eq!(reconnected.id, id);
-
-    let body = http_lookup(&hub, &admin, "name=builder").await?;
-    let matches = body["matches"].as_array().expect("matches");
-    assert!(matches.iter().any(|m| m["id"] == id.to_string()));
+    let old = lookup(&hub, "name=builder").await?;
+    assert_eq!(old["matches"].as_array().map(Vec::len), Some(0));
+    let new = lookup(&hub, "name=builder-2").await?;
+    assert_eq!(new["matches"][0]["id"], id.to_string());
+    assert_eq!(new["matches"][0]["role"], "member");
     Ok(())
 }
 
 #[tokio::test]
 async fn rename_collision_is_rejected() -> anyhow::Result<()> {
-    let (hub, admin) = admin_hub().await;
-    let (bob_id, bob) = enroll(&hub, &admin, "m1", "cc", "bob").await?;
-    enroll(&hub, &admin, "m1", "cc", "alice").await?;
-    let (mut client, _) =
-        connect_v2(&hub, &bob, "m1", "cc", "bob", Some(bob_id), &["json"]).await?;
-
-    client
-        .send(&ClientFrame::Rename {
-            request_id: None,
-            name: "alice".to_string(),
-        })
-        .await?;
-    match next_reply(&mut client).await? {
-        ServerFrame::RenameResult { status, code, .. } => {
-            assert_eq!(status, RenameStatus::Rejected);
-            assert_eq!(code, Some(ErrorCode::NameTaken));
-        }
-        other => panic!("expected rename result, got {other:?}"),
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn lookup_returns_newest_three_and_filters() -> anyhow::Result<()> {
-    let (hub, admin) = admin_hub().await;
-    let mut ids = Vec::new();
-    for (index, machine) in ["m1", "m2", "m3", "m4"].iter().enumerate() {
-        let (id, _) = enroll(&hub, &admin, machine, "cc", "builder").await?;
-        ids.push(id);
-        // Enrollment timestamps must be distinct for deterministic ordering.
-        tokio::time::sleep(Duration::from_millis(2 * (index as u64 + 1))).await;
-    }
-
-    let body = http_lookup(&hub, &admin, "name=builder").await?;
-    assert_eq!(body["truncated"], true);
-    let matches = body["matches"].as_array().expect("matches");
-    assert_eq!(matches.len(), 3);
-    assert_eq!(matches[0]["id"], ids[3].to_string());
-    assert_eq!(matches[1]["id"], ids[2].to_string());
-    assert_eq!(matches[2]["id"], ids[1].to_string());
-
-    let body = http_lookup(&hub, &admin, "name=builder&machine=m2").await?;
-    let matches = body["matches"].as_array().expect("matches");
-    assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0]["id"], ids[1].to_string());
-
-    let now = chrono::Utc::now().timestamp_millis();
-    let body = http_lookup(
+    let hub = start_hub().await;
+    let (_a, _) = connect_v2_session(
         &hub,
-        &admin,
-        &format!(
-            "name=builder&since={}&until={}",
-            now + 60_000,
-            now + 120_000
-        ),
+        TOKEN,
+        "m1",
+        "cc",
+        "a",
+        None,
+        Some("sa"),
+        None,
+        None,
+        &["json"],
     )
     .await?;
-    assert!(body["matches"].as_array().expect("matches").is_empty());
-    Ok(())
-}
-
-#[tokio::test]
-async fn lookup_requires_explicit_authorization() -> anyhow::Result<()> {
-    let raw = new_credential();
-    let admin = new_credential();
-    let hub = TestHub::start_with(|cfg| {
-        cfg.auth_mode = AuthMode::PerAgent;
-        cfg.pepper = PEPPER.to_string();
-        cfg.static_credentials.push(StaticCredential {
-            address: "m1/cc/bob".to_string(),
-            role: Role::Agent,
-            hmac_sha256: credential_hash(PEPPER, &raw),
-            expires_at: None,
-        });
-        cfg.static_credentials.push(StaticCredential {
-            address: "ops/admin/hub".to_string(),
-            role: Role::Admin,
-            hmac_sha256: credential_hash(PEPPER, &admin),
-            expires_at: None,
-        });
+    let (mut b, _) = connect_v2_session(
+        &hub,
+        TOKEN,
+        "m1",
+        "cc",
+        "b",
+        None,
+        Some("sb"),
+        None,
+        None,
+        &["json"],
+    )
+    .await?;
+    b.send(&ClientFrame::Rename {
+        request_id: None,
+        name: "a".to_string(),
     })
-    .await;
-
-    let (mut client, _) = connect_v2(&hub, &raw, "m1", "cc", "bob", None, &["json"]).await?;
-    let id = client.id;
-    client
-        .send(&ClientFrame::Lookup {
-            request_id: None,
-            name: "bob".to_string(),
-            machine: None,
-            harness: None,
-            limit: None,
-            since: None,
-            until: None,
-        })
-        .await?;
-    match next_reply(&mut client).await? {
-        ServerFrame::Error { code, .. } => assert_eq!(code, ErrorCode::NotAuthorized),
-        other => panic!("expected not_authorized, got {other:?}"),
-    }
-
-    let response = reqwest::Client::new()
-        .post(hub.url(&format!("/api/authorize/{id}")))
-        .bearer_auth(&admin)
-        .send()
-        .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-
-    client
-        .send(&ClientFrame::Lookup {
-            request_id: None,
-            name: "bob".to_string(),
-            machine: None,
-            harness: None,
-            limit: None,
-            since: None,
-            until: None,
-        })
-        .await?;
-    match next_reply(&mut client).await? {
-        ServerFrame::LookupResult { matches, .. } => {
-            assert_eq!(matches.len(), 1);
-            assert_eq!(matches[0].id, id);
+    .await?;
+    match next_rename(&mut b).await? {
+        ServerFrame::RenameResult { status, code, .. } => {
+            assert_eq!(status, RenameStatus::Rejected);
+            assert_eq!(code, Some(crossmessage_hub::error::ErrorCode::NameTaken));
         }
-        other => panic!("expected lookup result, got {other:?}"),
+        other => panic!("expected rename_result, got {other:?}"),
     }
     Ok(())
 }
 
 #[tokio::test]
-async fn admin_move_preserves_identity() -> anyhow::Result<()> {
-    let (hub, admin) = admin_hub().await;
-    let (id, credential) = enroll(&hub, &admin, "m1", "cc", "bob").await?;
-    let (client, _) = connect_v2(&hub, &credential, "m1", "cc", "bob", Some(id), &["json"]).await?;
-    drop(client);
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let response = reqwest::Client::new()
-        .post(hub.url(&format!("/api/agents/{id}/move")))
-        .bearer_auth(&admin)
-        .json(&serde_json::json!({
-            "address": {"machine": "m2", "harness": "cc", "name": "bob"},
-        }))
-        .send()
+async fn lookup_returns_newest_three_and_includes_offline_agents() -> anyhow::Result<()> {
+    let hub = start_hub().await;
+    let mut clients = Vec::new();
+    for (index, machine) in ["m1", "m2", "m3", "m4"].iter().enumerate() {
+        let (client, _) = connect_v2_session(
+            &hub,
+            TOKEN,
+            machine,
+            "cc",
+            "worker",
+            None,
+            Some(&format!("s-{index}")),
+            None,
+            None,
+            &["json"],
+        )
         .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+        clients.push(client);
+    }
+    for client in clients {
+        client.close().await?;
+    }
 
-    let (moved, _) = connect_v2(&hub, &credential, "m2", "cc", "bob", Some(id), &["json"]).await?;
-    assert_eq!(moved.id, id);
+    let result = lookup(&hub, "name=worker").await?;
+    let matches = result["matches"].as_array().expect("matches");
+    assert_eq!(matches.len(), 3);
+    assert_eq!(result["truncated"], true);
+    for entry in matches {
+        assert_eq!(entry["role"], "member");
+        assert_eq!(entry["online"], false);
+    }
 
-    let body = http_lookup(&hub, &admin, "name=bob&machine=m2").await?;
-    let matches = body["matches"].as_array().expect("matches");
+    let filtered = lookup(&hub, "name=worker&machine=m2&limit=10").await?;
+    let matches = filtered["matches"].as_array().expect("matches");
     assert_eq!(matches.len(), 1);
-    assert_eq!(matches[0]["id"], id.to_string());
+    assert_eq!(matches[0]["machine"], "m2");
+    assert_eq!(filtered["truncated"], false);
     Ok(())
 }
 
 #[tokio::test]
-async fn move_requires_admin_and_an_offline_target() -> anyhow::Result<()> {
-    let (hub, admin) = admin_hub().await;
-    let (id, credential) = enroll(&hub, &admin, "m1", "cc", "bob").await?;
-    let (client, _) = connect_v2(&hub, &credential, "m1", "cc", "bob", Some(id), &["json"]).await?;
-
-    let response = reqwest::Client::new()
-        .post(hub.url(&format!("/api/agents/{id}/move")))
-        .bearer_auth(&credential)
-        .json(&serde_json::json!({
-            "address": {"machine": "m2", "harness": "cc", "name": "bob"},
-        }))
-        .send()
-        .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::FORBIDDEN);
-
-    let response = reqwest::Client::new()
-        .post(hub.url(&format!("/api/agents/{id}/move")))
-        .bearer_auth(&admin)
-        .json(&serde_json::json!({
-            "address": {"machine": "m2", "harness": "cc", "name": "bob"},
-        }))
-        .send()
-        .await?;
-    assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
-    drop(client);
+async fn lookup_with_an_unknown_name_is_empty_not_an_error() -> anyhow::Result<()> {
+    let hub = start_hub().await;
+    let result = lookup(&hub, "name=nobody").await?;
+    assert_eq!(result["matches"].as_array().map(Vec::len), Some(0));
     Ok(())
 }

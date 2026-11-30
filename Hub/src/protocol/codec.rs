@@ -122,6 +122,7 @@ mod tests {
             machine: "m1".to_string(),
             harness: "cc".to_string(),
             name: "alice".to_string(),
+            role: crate::auth::Role::Member,
             status: AgentStatus::Idle,
             last_seen: 1_763_912_945_123,
             ip: Some("10.0.0.1".to_string()),
@@ -150,6 +151,9 @@ mod tests {
             agent_id: Uuid::now_v7(),
             protocol: 1,
             codec: Codec::MsgPack,
+            role: crate::auth::Role::Leader,
+            features: Vec::new(),
+            session_secret: None,
             agents: vec![sample_summary()],
             pending: 0,
         };

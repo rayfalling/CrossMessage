@@ -9,17 +9,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::Deserialize;
 
-use crate::auth::{AuthMode, Role};
-
-/// Static credential declared in the TOML file. The raw credential never
-/// appears here; only its HMAC-SHA-256 verifier.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StaticCredential {
-    pub address: String,
-    pub role: Role,
-    pub hmac_sha256: String,
-    pub expires_at: Option<i64>,
-}
+use crate::auth::{ProxyRecord, TokenRecord, Trust};
 
 /// Upper bounds keep `mpsc::channel`, `Semaphore::new`, and ms→i64 casts in a
 /// safe range.
@@ -33,11 +23,18 @@ const BUDGET_HEADROOM: usize = 65_536;
 pub struct Config {
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
+    /// Source configuration file, used by the loopback reload endpoint.
+    pub config_path: Option<PathBuf>,
+    /// Trust policy: `shared` or `credential`.
+    pub trust: Trust,
+    /// The global token in `shared` mode.
     pub token: String,
-    pub auth_mode: AuthMode,
+    /// Server-side pepper for token and session verifiers.
     pub pepper: String,
-    pub enrollment: bool,
-    pub static_credentials: Vec<StaticCredential>,
+    /// Role tokens in `credential` mode.
+    pub tokens: Vec<TokenRecord>,
+    /// Proxy tokens in `credential` mode.
+    pub proxies: Vec<ProxyRecord>,
     pub max_message_bytes: usize,
     pub max_file_bytes: u64,
     pub hello_timeout: Duration,
@@ -59,11 +56,12 @@ impl Default for Config {
         Self {
             bind: "127.0.0.1:8787".parse().expect("static address is valid"),
             data_dir: PathBuf::from("Hub/data"),
+            config_path: None,
+            trust: Trust::Shared,
             token: String::new(),
-            auth_mode: AuthMode::Shared,
             pepper: String::new(),
-            enrollment: false,
-            static_credentials: Vec::new(),
+            tokens: Vec::new(),
+            proxies: Vec::new(),
             max_message_bytes: 1024 * 1024,
             max_file_bytes: 512 * 1024 * 1024,
             hello_timeout: Duration::from_secs(10),
@@ -113,25 +111,23 @@ struct ServerSection {
     data_dir: Option<PathBuf>,
 }
 
+/// Accepts the current `trust` key and the legacy `mode` key so an old config
+/// does not fail to parse during migration. `credentials`/`enrollment` from the
+/// 2026-11-29 draft are ignored; use `cmctl token issue` instead.
 #[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct AuthSection {
+    trust: Option<Trust>,
+    mode: Option<String>,
     token: Option<String>,
-    mode: Option<AuthMode>,
     pepper: Option<String>,
+    #[serde(default)]
+    tokens: Vec<TokenRecord>,
+    #[serde(default)]
+    proxies: Vec<ProxyRecord>,
+    #[serde(default)]
     enrollment: Option<bool>,
     #[serde(default)]
-    credentials: Vec<StaticCredentialFile>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StaticCredentialFile {
-    address: String,
-    role: Role,
-    hmac_sha256: String,
-    #[serde(default)]
-    expires_at: Option<i64>,
+    credentials: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -173,6 +169,7 @@ impl Config {
             let file: FileConfig = toml::from_str(&text)
                 .with_context(|| format!("parsing config file {}", path.display()))?;
             cfg.apply_file(file)?;
+            cfg.config_path = Some(path.to_path_buf());
         }
 
         if let Ok(token) = std::env::var("CM_HUB_TOKEN")
@@ -195,25 +192,29 @@ impl Config {
         if let Some(dir) = file.server.data_dir {
             self.data_dir = dir;
         }
+        if let Some(trust) = file.auth.trust {
+            self.trust = trust;
+        } else if let Some(mode) = file.auth.mode {
+            self.trust = match mode.as_str() {
+                "shared" => Trust::Shared,
+                "dual" | "per-agent" => Trust::Credential,
+                other => bail!(
+                    "unknown legacy [auth].mode {other:?}; use trust = \"shared\" or \"credential\""
+                ),
+            };
+        }
         if let Some(token) = file.auth.token {
             self.token = token;
-        }
-        if let Some(mode) = file.auth.mode {
-            self.auth_mode = mode;
         }
         if let Some(pepper) = file.auth.pepper {
             self.pepper = pepper;
         }
-        if let Some(enrollment) = file.auth.enrollment {
-            self.enrollment = enrollment;
-        }
-        for credential in file.auth.credentials {
-            self.static_credentials.push(StaticCredential {
-                address: credential.address,
-                role: credential.role,
-                hmac_sha256: credential.hmac_sha256,
-                expires_at: credential.expires_at,
-            });
+        self.tokens.extend(file.auth.tokens);
+        self.proxies.extend(file.auth.proxies);
+        if file.auth.enrollment == Some(true) || !file.auth.credentials.is_empty() {
+            tracing::warn!(
+                "ignoring [auth].enrollment/credentials from the 2026-11-29 draft; use cmctl token issue"
+            );
         }
         if let Some(v) = file.limits.max_message_bytes {
             self.max_message_bytes = v;
@@ -283,31 +284,47 @@ impl Config {
     /// Validate the effective configuration. Called by [`Config::load`] and by
     /// `Hub::open` so embedded callers cannot bypass it.
     pub fn validate(&self) -> anyhow::Result<()> {
-        if self.auth_mode != AuthMode::PerAgent {
-            if self.token.is_empty() {
+        match self.trust {
+            Trust::Shared => {
+                if self.token.is_empty() {
+                    bail!(
+                        "no hub token configured (set [auth].token in the TOML file, CM_HUB_TOKEN, or --token)"
+                    );
+                }
+                if self.token.len() < 8 {
+                    bail!("hub token is too short; use at least 8 characters");
+                }
+            }
+            Trust::Credential => {
+                if self.pepper.chars().count() < 16 {
+                    bail!("auth.pepper must be at least 16 characters when trust = \"credential\"");
+                }
+            }
+        }
+        let mut seen_tokens = std::collections::HashSet::new();
+        for token in &self.tokens {
+            if !seen_tokens.insert(token.id) {
+                bail!("duplicate auth.tokens id: {}", token.id);
+            }
+            if !crate::auth::is_hash_hex(&token.hmac_sha256) {
                 bail!(
-                    "no hub token configured (set [auth].token in the TOML file, CM_HUB_TOKEN, or --token)"
+                    "auth.tokens hmac_sha256 for {} must be 64 lowercase hex characters",
+                    token.id
                 );
             }
-            if self.token.len() < 8 {
-                bail!("hub token is too short; use at least 8 characters");
-            }
         }
-        if self.auth_mode != AuthMode::Shared && self.pepper.chars().count() < 16 {
-            bail!("auth.pepper must be at least 16 characters when auth.mode is dual or per-agent");
-        }
-        let mut seen_addresses = std::collections::HashSet::new();
-        for credential in &self.static_credentials {
-            crate::protocol::validate_address(&credential.address).map_err(|message| {
-                anyhow::anyhow!("invalid auth.credentials address: {message}")
-            })?;
-            if !seen_addresses.insert(credential.address.clone()) {
-                bail!("duplicate auth.credentials address: {}", credential.address);
+        let mut seen_proxies = std::collections::HashSet::new();
+        for proxy in &self.proxies {
+            if !seen_proxies.insert(proxy.id) {
+                bail!("duplicate auth.proxies id: {}", proxy.id);
             }
-            if !crate::auth::is_hash_hex(&credential.hmac_sha256) {
+            if proxy.machine.trim().is_empty() || proxy.machine_code.trim().is_empty() {
+                bail!("auth.proxies {} needs machine and machine_code", proxy.id);
+            }
+            if !crate::auth::is_hash_hex(&proxy.hmac_sha256) {
                 bail!(
-                    "auth.credentials hmac_sha256 for {} must be 64 lowercase hex characters",
-                    credential.address
+                    "auth.proxies hmac_sha256 for {} must be 64 lowercase hex characters",
+                    proxy.id
                 );
             }
         }
@@ -415,6 +432,21 @@ impl Config {
         }
     }
 
+    /// Convenience constructor for credential-mode tests.
+    pub fn for_credential_embedding(
+        data_dir: PathBuf,
+        pepper: impl Into<String>,
+        tokens: Vec<TokenRecord>,
+    ) -> Self {
+        Self {
+            data_dir,
+            trust: Trust::Credential,
+            pepper: pepper.into(),
+            tokens,
+            ..Default::default()
+        }
+    }
+
     pub fn is_placeholder_token(&self) -> bool {
         self.token.contains("REPLACE_ME") || self.token.contains("PLACEHOLDER")
     }
@@ -436,6 +468,21 @@ mod tests {
         let mut cfg = valid();
         cfg.token.clear();
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn credential_mode_requires_a_pepper() {
+        let cfg = Config {
+            trust: Trust::Credential,
+            token: String::new(),
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+        let cfg = Config {
+            pepper: "0123456789abcdef".to_string(),
+            ..cfg
+        };
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

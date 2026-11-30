@@ -11,10 +11,34 @@ import { randomUUID } from "node:crypto";
 import type {
   AgentComponents,
   AgentSummary,
+  DshAgent,
   Envelope,
   RoomFrame,
   Target,
 } from "./types.js";
+
+// ---------------------------------------------------------------------------
+// Session lineage (protocol v2 §6.6)
+// ---------------------------------------------------------------------------
+
+/**
+ * True for a DSH teammate/subagent session: the log header carries a
+ * `parentSession`, `origin: "subagent"`, or `delegationDepth > 0`.
+ */
+export function isChildSessionHeader(header: unknown): boolean {
+  if (!header || typeof header !== "object") return false;
+  const record = header as Record<string, unknown>;
+  const parent = record.parentSession;
+  if (typeof parent === "string" && parent.trim().length > 0) return true;
+  if (record.origin === "subagent") return true;
+  const depth = record.delegationDepth;
+  return typeof depth === "number" && Number.isFinite(depth) && depth > 0;
+}
+
+/** True when the execution context belongs to a child session. */
+export function isChildSessionAgent(agent: DshAgent | undefined): boolean {
+  return isChildSessionHeader(agent?.session?.header);
+}
 
 // ---------------------------------------------------------------------------
 // Address and room-name rules (protocol v1 §2, §7)

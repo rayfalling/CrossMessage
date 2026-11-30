@@ -38,8 +38,15 @@ impl TestHub {
     pub async fn start_with(configure: impl FnOnce(&mut Config)) -> Self {
         let dir = tempfile::tempdir().expect("temp dir");
         let mut cfg = Config::for_embedding(dir.path().to_path_buf(), TOKEN);
-        cfg.bind = "127.0.0.1:0".parse().expect("addr");
         configure(&mut cfg);
+        Self::start_config(cfg, dir).await
+    }
+
+    /// Start a Hub from a fully prepared configuration (for tests that need a
+    /// real config file path, such as reload/checksum and admin endpoints).
+    pub async fn start_config(mut cfg: Config, dir: tempfile::TempDir) -> Self {
+        cfg.bind = "127.0.0.1:0".parse().expect("addr");
+        let token = cfg.token.clone();
         let hub = Hub::open(cfg).await.expect("hub open");
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -49,16 +56,19 @@ impl TestHub {
         let app = hub.app();
         let (tx, rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = rx.await;
-                })
-                .await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
         });
 
         Self {
             addr,
-            token: TOKEN.to_string(),
+            token,
             hub,
             server,
             shutdown: Some(tx),
@@ -131,11 +141,14 @@ impl RestartableHub {
         let app = hub.app();
         let (tx, rx) = oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = rx.await;
-                })
-                .await;
+            let _ = axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
         });
 
         Ok(Self {
@@ -234,6 +247,7 @@ pub async fn connect_to(
             protocol: PROTOCOL_VERSION,
             token: token.to_string(),
             credential: String::new(),
+            requested_role: None,
             host: None,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
@@ -243,6 +257,7 @@ pub async fn connect_to(
                 id: None,
                 rooms: Vec::new(),
                 session: None,
+                session_secret: None,
                 cwd: Some(format!("/tmp/{name}")),
                 ip: Some("10.0.0.1".to_string()),
                 port: Some(9000),
@@ -253,27 +268,68 @@ pub async fn connect_to(
     .await
 }
 
-/// Connect with a v2 per-agent credential. `agent_id` is the stable-id claim.
+/// Connect with a v2 role token. `agent_id` is the stable-id claim.
 pub async fn connect_v2(
     hub: &TestHub,
-    credential: &str,
+    token: &str,
     machine: &str,
     harness: &str,
     name: &str,
     agent_id: Option<Uuid>,
     codecs: &[&str],
 ) -> anyhow::Result<(Client, ServerFrame)> {
-    connect_v2_host(
-        hub, credential, machine, harness, name, agent_id, None, codecs,
+    connect_v2_session(
+        hub, token, machine, harness, name, agent_id, None, None, None, codecs,
     )
     .await
 }
 
-/// Connect as a v2 remote host, registering launch templates.
+/// Connect with a v2 role token and an explicit session binding/request.
+#[allow(clippy::too_many_arguments)]
+pub async fn connect_v2_session(
+    hub: &TestHub,
+    token: &str,
+    machine: &str,
+    harness: &str,
+    name: &str,
+    agent_id: Option<Uuid>,
+    session: Option<&str>,
+    session_secret: Option<&str>,
+    requested_role: Option<crossmessage_hub::auth::Role>,
+    codecs: &[&str],
+) -> anyhow::Result<(Client, ServerFrame)> {
+    connect_hello(
+        hub.addr,
+        Hello {
+            protocol: PROTOCOL_VERSION_V2,
+            token: token.to_string(),
+            credential: String::new(),
+            requested_role,
+            host: None,
+            codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
+            agent: AgentInfo {
+                machine: machine.to_string(),
+                harness: harness.to_string(),
+                name: name.to_string(),
+                id: agent_id,
+                rooms: Vec::new(),
+                session: session.map(str::to_string),
+                session_secret: session_secret.map(str::to_string),
+                cwd: Some(format!("/tmp/{name}")),
+                ip: Some("10.0.0.1".to_string()),
+                port: Some(9000),
+                caps: vec!["file".to_string()],
+            },
+        },
+    )
+    .await
+}
+
+/// Connect as a legacy v2 host, registering launch templates.
 #[allow(clippy::too_many_arguments)]
 pub async fn connect_v2_host(
     hub: &TestHub,
-    credential: &str,
+    token: &str,
     machine: &str,
     harness: &str,
     name: &str,
@@ -285,8 +341,9 @@ pub async fn connect_v2_host(
         hub.addr,
         Hello {
             protocol: PROTOCOL_VERSION_V2,
-            token: String::new(),
-            credential: credential.to_string(),
+            token: token.to_string(),
+            credential: String::new(),
+            requested_role: None,
             host,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
@@ -296,6 +353,7 @@ pub async fn connect_v2_host(
                 id: agent_id,
                 rooms: Vec::new(),
                 session: None,
+                session_secret: None,
                 cwd: Some(format!("/tmp/{name}")),
                 ip: Some("10.0.0.1".to_string()),
                 port: Some(9000),

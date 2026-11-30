@@ -3,9 +3,13 @@
       name: "file:///F:/CrossMessage/Agent/dsh/dist/index.js"
       config:
         hub: "ws://127.0.0.1:8787"
-        token: "<shared hub token>"
+        token: "<shared hub token or cm2_ role token>"
+        # protocol: 2               # 2 (default, both trust policies) or legacy 1
+        # requestedRole: "member"   # lower than the token role; child sessions always member
+        # sessionSecret: "<proof>"  # headless binding proof (cm-proxy injects it)
         machine: "workstation-01"
         harness: "dsh"
         # agentName: "dsh-desktop"   # optional; each session derives one otherwise
-        # sendConfirmMs: 1000
+        # sendConfirmMs: 1000        # v1 fallback only
+        # sendResultTimeoutMs: 5000  # protocol 2 positive send_result wait
         # push: true                 # wake an idle session on a peer message

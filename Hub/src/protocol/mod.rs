@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
+use crate::auth::Role;
+
 pub use codec::{Codec, WireFrame};
 pub use envelope::{
     AgentInfo, AgentStatus, AgentSummary, Body, Envelope, FileBody, IncomingMessage, MsgKind,
@@ -23,6 +25,25 @@ pub const PROTOCOL_VERSION: u8 = 1;
 /// Highest protocol version understood by this hub.
 pub const PROTOCOL_VERSION_V2: u8 = 2;
 
+/// Features advertised in a v2 `welcome`.
+pub const V2_FEATURES: &[&str] = &[
+    "rename",
+    "lookup",
+    "wake",
+    "send_result",
+    "msgpack",
+    "rooms_autojoin",
+    "session_binding",
+    "proxy",
+];
+
+pub fn v2_features() -> Vec<String> {
+    V2_FEATURES
+        .iter()
+        .map(|feature| feature.to_string())
+        .collect()
+}
+
 /// First client frame. Always JSON, regardless of the negotiated codec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -31,9 +52,12 @@ pub struct Hello {
     /// not `invalid_frame`.
     #[serde(default, deserialize_with = "deserialize_token")]
     pub token: String,
-    /// v2 per-agent credential.
+    /// v2 per-agent credential (legacy field; ignored by the revision).
     #[serde(default)]
     pub credential: String,
+    /// v2 revision: optional requested role. The Hub never upgrades.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_role: Option<Role>,
     #[serde(default)]
     pub codecs: Vec<String>,
     pub agent: AgentInfo,
@@ -208,6 +232,9 @@ pub struct LookupMatch {
     pub machine: String,
     pub harness: String,
     pub name: String,
+    /// Effective role (v2 revision).
+    #[serde(default)]
+    pub role: Role,
     pub online: bool,
     pub wakeable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -224,6 +251,15 @@ pub enum ServerFrame {
         agent_id: Uuid,
         protocol: u8,
         codec: Codec,
+        /// Effective role of this session (v2 revision).
+        #[serde(default)]
+        role: Role,
+        /// Accepted v2 capabilities.
+        #[serde(default)]
+        features: Vec<String>,
+        /// One-time binding secret for a headless session without a session id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_secret: Option<String>,
         agents: Vec<AgentSummary>,
         pending: u64,
     },
@@ -485,6 +521,7 @@ mod tests {
             id: None,
             rooms: Vec::new(),
             session: None,
+            session_secret: None,
             cwd: None,
             ip: None,
             port: None,

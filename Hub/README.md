@@ -4,11 +4,11 @@ Rust 2024 / Tokio / axum implementation of the hub described in
 [`../protocol/v1.md`](../protocol/v1.md) and the revised
 [`../protocol/v2.md`](../protocol/v2.md).
 
-Status: the current code implements the **2026-11-29 v2 draft** (per-agent
-credentials, `dual`/`per-agent` modes, admin authorization, `cm-host`). The
-**2026-11-30 trust-model revision** is the target: two trust policies
-(`shared` / `credential`), member/leader roles, session-bound identity,
-`cm-proxy`, and a local operator CLI. The revision is not implemented yet.
+Status: the Hub implements the **2026-11-30 trust-model revision**: two trust
+policies (`shared` / `credential`), member/leader roles, session-bound identity,
+`cm-proxy`, and the loopback operator endpoints. Unit and single-machine
+integration tests pass; two-machine validation is pending. Legacy `Agent/host`
+registration is rejected.
 
 One TCP port serves the WebSocket control plane (`/ws`), the proxy control
 channel (`/ws/proxy`), file upload/download, `/health`, `/api/agents`,

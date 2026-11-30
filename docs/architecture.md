@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the internals of CrossMessage. Protocol v1 is frozen and its Hub and adapters are implemented; the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)) is a design on the `v2` branch and is **not implemented yet**. Where this document and the protocol specs disagree, the specs win.
+This document describes the internals of CrossMessage. Protocol v1 is frozen and its Hub and adapters are implemented; the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)) is implemented on the `v2` branch, with unit and single-machine integration tests passing and two-machine validation pending. Where this document and the protocol specs disagree, the specs win.
 
 ## Components
 

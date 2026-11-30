@@ -26,6 +26,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "mcp__crossmessage__cm_(create|wake)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "uv run --directory <repo>/Agent/claude crossmessage-hook pre-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
     ]
   }
 }

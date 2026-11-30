@@ -1,8 +1,11 @@
 /**
  * CrossMessage Hub client for the DSH adapter.
  *
- * - WebSocket control plane (`/ws`), JSON codec only.
- * - HTTP file plane (`POST /files`, `GET /files/{id}`) with a bearer token.
+ * - WebSocket control plane (`/ws`), protocol 2 by default (both trust
+ *   policies) with MessagePack negotiated and JSON fallback.  `protocol: 1` is
+ *   the legacy shared-trust path.
+ * - HTTP file/agent plane (`/files`, `/api/create`, `/api/agents/{id}/wake`)
+ *   with the same bearer `CM_TOKEN`.
  * - The token is sent only in the `hello` frame and in HTTP authorization
  *   headers; it is never logged.
  */
@@ -16,6 +19,8 @@ import type {
   AgentStatus,
   AgentSummary,
   Codec,
+  CreateInput,
+  CreateResult,
   DownloadResult,
   Envelope,
   FileMeta,
@@ -23,15 +28,22 @@ import type {
   HelloFrame,
   LookupResultFrame,
   RenameResultFrame,
+  Role,
   RoomAction,
   RoomCursor,
   RoomFrame,
   SendInput,
   SendResultFrame,
   ServerFrame,
+  WakeResult,
   WelcomeFrame,
 } from "./types.js";
-import { isFileBody, isValidComponent, isValidRoomName } from "./format.js";
+import {
+  isFileBody,
+  isValidComponent,
+  isValidRoomName,
+  parseAgentAddress,
+} from "./format.js";
 
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
@@ -48,18 +60,25 @@ export type Logger = (
 export interface HubClientOptions {
   /** `ws://host:port`, `http://host:port`, or bare `host:port`. */
   hub: string;
-  /** v1 shared token. Exactly one of `token`/`credential` is required. */
-  token?: string;
-  /** v2 per-agent credential (`cm2_...`). */
-  credential?: string;
+  /**
+   * `CM_TOKEN`: the shared global token in `shared`, or a role token
+   * (`cm2_...`) in `credential`.
+   */
+  token: string;
   machine: string;
   harness: string;
   name: string;
-  /** Codec preference; defaults to msgpack+json with a credential, else json. */
+  /** Wire protocol. Default 2; `1` is the legacy shared-trust fallback. */
+  protocol?: 1 | 2;
+  /** Ask for a lower role than the token grants (`member`/`leader`). */
+  requestedRole?: Role;
+  /** Headless binding proof issued by the Hub (or injected by cm-proxy). */
+  sessionSecret?: string;
+  /** Codec preference; defaults to msgpack+json for protocol 2, else json. */
   codecs?: Codec[];
-  /** Rooms to join at registration (v2). */
+  /** Rooms to join at registration (protocol 2). */
   rooms?: string[];
-  /** Opaque session reference for wake (v2). */
+  /** Opaque session reference for wake (protocol 2). */
   session?: string;
   cwd?: string;
   ip?: string;
@@ -70,6 +89,8 @@ export interface HubClientOptions {
   connectTimeoutMs?: number;
   /** Default 10000 ms; used for room join/leave/list correlation. */
   requestTimeoutMs?: number;
+  /** Default 5000 ms; how long `send` waits for a positive `send_result`. */
+  sendResultTimeoutMs?: number;
   /** Default 45000 ms; reconnect when no `pong` arrives within this window. */
   pongTimeoutMs?: number;
   /** Default 30000 ms; used as an AbortSignal timeout for HTTP calls. */
@@ -117,6 +138,8 @@ export interface HubClientLike {
   listAgents(): Promise<AgentSummary[]>;
   uploadFile(filePath: string): Promise<FileMeta>;
   downloadFile(fileId: string, outPath: string): Promise<DownloadResult>;
+  create(input: CreateInput): Promise<CreateResult>;
+  wake(addressOrId: string): Promise<WakeResult>;
 }
 
 export class HubError extends Error {
@@ -194,6 +217,8 @@ export function normalizeHubUrl(raw: string): NormalizedHub {
 
 interface WebSocketLike {
   readonly readyState: number;
+  /** Frames are delivered as ArrayBuffer rather than Blob when supported. */
+  binaryType?: string;
   send(data: string | Uint8Array): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: string, listener: (event: any) => void): void;
@@ -230,9 +255,16 @@ const HANDSHAKE_FATAL_CODES = new Set([
   "unsupported_codec",
   "invalid_frame",
   "too_large",
+  // Persistent or identity-level rejections: retrying cannot succeed.
+  "kicked",
+  "token_revoked",
+  "address_in_use",
+  "session_mismatch",
 ]);
 
 const FILE_ID_HEX = /^[0-9a-f]{64}$/;
+const AGENT_ID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function toError(value: unknown): Error {
   if (value instanceof Error) return value;
@@ -288,7 +320,9 @@ export class HubClient implements HubClientLike {
   private addressValue: string;
 
   private readonly authSecret: string;
-  private readonly credential?: string;
+  private readonly protocolValue: 1 | 2;
+  private readonly requestedRole?: Role;
+  private sessionSecretValue?: string;
   private readonly machine: string;
   private readonly harness: string;
   private name: string;
@@ -302,6 +336,7 @@ export class HubClient implements HubClientLike {
   private readonly pingIntervalMs: number;
   private readonly connectTimeoutMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly sendResultTimeoutMs: number;
   private readonly pongTimeoutMs: number;
   private readonly httpTimeoutMs: number;
   private readonly reconnectEnabled: boolean;
@@ -326,6 +361,8 @@ export class HubClient implements HubClientLike {
   private lastPongAt = 0;
   private welcomeFrame: WelcomeFrame | null = null;
   private agentIdValue: string | null = null;
+  private roleValue: Role | null = null;
+  private featuresValue: string[] = [];
   private agents: AgentSummary[] = [];
   private pingTimer: ReturnType<typeof setInterval> | null = null;
   private livenessTimer: ReturnType<typeof setInterval> | null = null;
@@ -342,18 +379,21 @@ export class HubClient implements HubClientLike {
       throw new Error("HubClient options are required");
     }
     if (!options.hub) throw new Error("CM_HUB / hub URL is required");
-    if (!options.token && !options.credential) {
-      throw new Error("CM_CREDENTIAL or CM_TOKEN / token is required");
+    if (!options.token) throw new Error("CM_TOKEN / token is required");
+    if (options.protocol !== undefined && options.protocol !== 1 && options.protocol !== 2) {
+      throw new Error(`unsupported protocol version: ${String(options.protocol)}`);
     }
 
     const normalized = normalizeHubUrl(options.hub);
     this.wsUrl = normalized.wsUrl;
     this.httpBase = normalized.httpBase;
-    this.credential = options.credential || undefined;
-    this.authSecret = options.credential || options.token || "";
+    this.protocolValue = options.protocol ?? 2;
+    this.authSecret = options.token;
+    this.requestedRole = options.requestedRole;
+    this.sessionSecretValue = options.sessionSecret;
     this.codecPreference =
       options.codecs ??
-      (this.credential ? ["msgpack", "json"] : ["json"]);
+      (this.protocolValue === 2 ? ["msgpack", "json"] : ["json"]);
     this.rooms = options.rooms ?? [];
     this.session = options.session;
 
@@ -380,6 +420,7 @@ export class HubClient implements HubClientLike {
     this.pingIntervalMs = options.pingIntervalMs ?? 15_000;
     this.connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 10_000;
+    this.sendResultTimeoutMs = options.sendResultTimeoutMs ?? 5_000;
     this.pongTimeoutMs = options.pongTimeoutMs ?? 45_000;
     this.httpTimeoutMs = options.httpTimeoutMs ?? 30_000;
     this.reconnectEnabled = options.reconnect !== false;
@@ -409,6 +450,22 @@ export class HubClient implements HubClientLike {
 
   get hubUrl(): string {
     return this.wsUrl;
+  }
+
+  get protocol(): 1 | 2 {
+    return this.protocolValue;
+  }
+
+  get role(): Role | null {
+    return this.roleValue;
+  }
+
+  get features(): string[] {
+    return [...this.featuresValue];
+  }
+
+  get sessionSecret(): string | undefined {
+    return this.sessionSecretValue;
   }
 
   get lastAgents(): AgentSummary[] {
@@ -520,15 +577,21 @@ export class HubClient implements HubClientLike {
     if (input.expires_at !== undefined) msg.expires_at = input.expires_at;
     if (input.ack_required !== undefined) msg.ack_required = input.ack_required;
 
-    if (!this.credential) {
+    if (this.protocolValue === 1) {
+      // v1 has no positive send confirmation.
       this.sendFrame({ t: "send", msg });
       return null;
     }
     const requestId = randomUUID();
-    const result = await this.waitForResult(this.sendWaiters, requestId, (timer) => {
-      this.sendFrame({ t: "send", request_id: requestId, msg });
-      return timer;
-    });
+    const result = await this.waitForResult(
+      this.sendWaiters,
+      requestId,
+      (timer) => {
+        this.sendFrame({ t: "send", request_id: requestId, msg });
+        return timer;
+      },
+      this.sendResultTimeoutMs,
+    );
     if (result.status === "rejected") {
       throw new HubError(
         result.code ?? "rejected",
@@ -539,8 +602,8 @@ export class HubClient implements HubClientLike {
   }
 
   async rename(name: string): Promise<RenameResultFrame> {
-    if (!this.credential) {
-      throw new HubError("not_authorized", "rename requires a v2 credential");
+    if (this.protocolValue !== 2) {
+      throw new HubError("not_supported", "rename requires protocol 2");
     }
     if (!isValidComponent(name)) {
       throw new HubError("invalid_frame", `invalid agent name: ${name}`);
@@ -574,8 +637,8 @@ export class HubClient implements HubClientLike {
       until?: number;
     } = {},
   ): Promise<LookupResultFrame> {
-    if (!this.credential) {
-      throw new HubError("not_authorized", "lookup requires a v2 credential");
+    if (this.protocolValue !== 2) {
+      throw new HubError("not_supported", "lookup requires protocol 2");
     }
     const requestId = randomUUID();
     const frame: Record<string, unknown> = {
@@ -594,17 +657,163 @@ export class HubClient implements HubClientLike {
     });
   }
 
+  private requireLeader(action: string): void {
+    if (this.protocolValue !== 2) {
+      throw new HubError(
+        "not_leader",
+        `${action} requires protocol 2 and a leader role`,
+      );
+    }
+    if (this.roleValue !== "leader") {
+      throw new HubError(
+        "not_leader",
+        `role ${this.roleValue ?? "unknown"} cannot ${action}`,
+      );
+    }
+  }
+
+  /** Resolve `id:<uuid>`, a bare UUID, a full address, or a short name. */
+  async resolveAgentId(addressOrId: string): Promise<string> {
+    const raw = String(addressOrId ?? "").trim();
+    const value = /^name:/i.test(raw) ? raw.slice("name:".length).trim() : raw;
+    if (value.length === 0) {
+      throw new HubError("invalid_target", "wake target is empty");
+    }
+    const lower = value.toLowerCase();
+    if (lower.startsWith("id:")) {
+      const id = value.slice(3).trim();
+      if (!AGENT_ID_RE.test(id)) {
+        throw new HubError("invalid_target", `invalid agent id: ${id}`);
+      }
+      return id.toLowerCase();
+    }
+    if (AGENT_ID_RE.test(value)) return lower;
+
+    if (value.includes("/")) {
+      const parsed = parseAgentAddress(value);
+      if (!parsed) {
+        throw new HubError(
+          "invalid_target",
+          `wake target must be a full machine/harness/name address: ${value}`,
+        );
+      }
+      return this.resolveLookup(parsed.name, parsed.machine, parsed.harness);
+    }
+    return this.resolveLookup(value);
+  }
+
+  private async resolveLookup(
+    name: string,
+    machine?: string,
+    harness?: string,
+  ): Promise<string> {
+    const result = await this.lookup(name, { machine, harness, limit: 100 });
+    const matches = Array.isArray(result.matches) ? result.matches : [];
+    if (matches.length === 0) {
+      throw new HubError("unknown_agent", `no registered agent matches ${name}`);
+    }
+    if (matches.length > 1) {
+      const candidates = matches
+        .map((match) => `${match.id} (${match.address})`)
+        .join(", ");
+      throw new HubError(
+        "ambiguous_host",
+        `wake target ${name} matches ${matches.length} agents: ${candidates}`,
+      );
+    }
+    return matches[0]!.id;
+  }
+
+  async create(input: CreateInput): Promise<CreateResult> {
+    this.requireLeader("create a session");
+    if (!input || typeof input !== "object") {
+      throw new HubError("invalid_argument", "create requires an input object");
+    }
+    if (!isValidComponent(input.machine)) {
+      throw new HubError("invalid_argument", "invalid machine component");
+    }
+    if (!isValidComponent(input.harness)) {
+      throw new HubError("invalid_argument", "invalid harness component");
+    }
+    if (typeof input.cwd !== "string" || input.cwd.trim().length === 0) {
+      throw new HubError("invalid_argument", "cwd must be a non-empty path");
+    }
+    if (typeof input.prompt !== "string" || input.prompt.trim().length === 0) {
+      throw new HubError("invalid_argument", "prompt must be non-empty");
+    }
+    const rooms = (input.rooms ?? []).map((room) => {
+      if (!isValidRoomName(room)) {
+        throw new HubError("invalid_argument", `invalid room name: ${room}`);
+      }
+      return room;
+    });
+    const payload: Record<string, unknown> = {
+      machine: input.machine,
+      harness: input.harness,
+      cwd: input.cwd,
+      prompt: input.prompt,
+      params: input.params ?? {},
+    };
+    if (rooms.length > 0) payload.rooms = rooms;
+    if (input.name !== undefined) {
+      if (!isValidComponent(input.name)) {
+        throw new HubError("invalid_argument", "invalid name component");
+      }
+      payload.name = input.name;
+    }
+    return this.postJson<CreateResult>("/api/create", payload);
+  }
+
+  async wake(addressOrId: string): Promise<WakeResult> {
+    this.requireLeader("wake an agent");
+    const id = await this.resolveAgentId(addressOrId);
+    return this.postJson<WakeResult>(
+      `/api/agents/${encodeURIComponent(id)}/wake`,
+      {},
+    );
+  }
+
+  private async postJson<T extends object>(
+    path: string,
+    payload: Record<string, unknown>,
+  ): Promise<T> {
+    const response = await fetch(`${this.httpBase}${path}`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${this.authSecret}`,
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+      signal: AbortSignal.timeout(this.httpTimeoutMs),
+    });
+    if (!response.ok) throw await httpError(response);
+    const text = await response.text();
+    if (text.trim().length === 0) return {} as T;
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return (
+        parsed && typeof parsed === "object" ? parsed : { result: parsed }
+      ) as T;
+    } catch {
+      throw new HubError("internal", "hub returned invalid JSON");
+    }
+  }
+
   private waitForResult<T>(
     waiters: Map<string, ResultWaiter<T>>,
     requestId: string,
     send: (timer: ReturnType<typeof setTimeout> | null) => void,
+    timeoutMs: number = this.requestTimeoutMs,
   ): Promise<T> {
     return new Promise<T>((resolve, reject) => {
       const waiter: ResultWaiter<T> = { resolve, reject, timer: null };
       waiter.timer = setTimeout(() => {
         waiters.delete(requestId);
-        reject(new Error("timed out waiting for a hub result"));
-      }, this.requestTimeoutMs);
+        // A send timeout is `unknown`, never `sent`: the Hub may or may not
+        // have persisted the envelope.
+        reject(new HubError("unknown", "timed out waiting for a hub result"));
+      }, timeoutMs);
       waiter.timer.unref?.();
       waiters.set(requestId, waiter);
       try {
@@ -817,6 +1026,16 @@ export class HubClient implements HubClientLike {
       this.failWelcome(toError(error));
       return promise;
     }
+    // Node/undici defaults binary frames to Blob; the msgpack decoder needs
+    // an ArrayBuffer (protocol v2 §11).
+    if (ws.binaryType !== "arraybuffer") {
+      try {
+        ws.binaryType = "arraybuffer";
+      } catch {
+        // A host without binaryType support falls back to its default; the
+        // decoder rejects Blob frames with a clear error.
+      }
+    }
 
     this.ws = ws;
     this.connecting = true;
@@ -872,17 +1091,19 @@ export class HubClient implements HubClientLike {
     if (typeof this.ip === "string" && this.ip.length > 0) agent.ip = this.ip;
 
     let hello: HelloFrame;
-    if (this.credential) {
+    if (this.protocolValue === 2) {
       if (this.agentIdValue) agent.id = this.agentIdValue;
       if (this.rooms.length > 0) agent.rooms = [...this.rooms];
       if (this.session) agent.session = this.session;
+      if (this.sessionSecretValue) agent.session_secret = this.sessionSecretValue;
       hello = {
         t: "hello",
         protocol: 2,
-        credential: this.credential,
+        token: this.authSecret,
         codecs: this.codecPreference,
         agent,
       };
+      if (this.requestedRole) hello.requested_role = this.requestedRole;
     } else {
       hello = {
         t: "hello",
@@ -962,7 +1183,7 @@ export class HubClient implements HubClientLike {
   }
 
   private handleWelcome(frame: WelcomeFrame): void {
-    const expectedProtocol = this.credential ? 2 : 1;
+    const expectedProtocol = this.protocolValue;
     if (frame.protocol !== expectedProtocol) {
       const error = new HubError(
         "protocol_mismatch",
@@ -974,7 +1195,7 @@ export class HubClient implements HubClientLike {
     }
     if (
       frame.codec !== "json" &&
-      !(this.credential && frame.codec === "msgpack")
+      !(this.protocolValue === 2 && frame.codec === "msgpack")
     ) {
       const error = new HubError(
         "unsupported_codec",
@@ -992,6 +1213,13 @@ export class HubClient implements HubClientLike {
     this.lastPongAt = Date.now();
     this.agentIdValue =
       typeof frame.agent_id === "string" ? frame.agent_id : this.agentIdValue;
+    this.roleValue = this.effectiveRole(frame);
+    this.featuresValue = Array.isArray(frame.features)
+      ? frame.features.filter((feature): feature is string => typeof feature === "string")
+      : [];
+    if (typeof frame.session_secret === "string" && frame.session_secret.length > 0) {
+      this.sessionSecretValue = frame.session_secret;
+    }
     this.agents = Array.isArray(frame.agents) ? frame.agents : [];
     this.welcomeFrame = frame;
     this.clearWelcomeTimer();
@@ -1005,10 +1233,23 @@ export class HubClient implements HubClientLike {
     this.log("info", "connected to CrossMessage hub", {
       address: this.address,
       agent_id: this.agentIdValue,
+      protocol: this.protocolValue,
+      role: this.roleValue,
       pending: frame.pending,
     });
     this.emit(this.onConnectionChange, true);
     this.emit(this.onWelcome, frame);
+  }
+
+  /**
+   * The effective role is the lower of the Hub's role and this session's own
+   * request.  A welcome without `role` (an older hub) grants leadership only
+   * on v1; a protocol 2 connection defaults to `member`.
+   */
+  private effectiveRole(frame: WelcomeFrame): Role {
+    if (this.requestedRole === "member") return "member";
+    if (frame.role === "member" || frame.role === "leader") return frame.role;
+    return frame.protocol === 1 ? "leader" : "member";
   }
 
   private handleHubError(code: string, message: string): void {

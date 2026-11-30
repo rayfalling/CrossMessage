@@ -1,59 +1,71 @@
 //! HTTP surface: health, agent listing, WebSocket upgrade, and file transfer.
 
+pub mod admin;
 pub mod agents;
-pub mod credentials;
 pub mod files;
-pub mod hosts;
+pub mod proxy_admin;
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::DefaultBodyLimit;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode, header};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 
 use crate::AppState;
-use crate::auth::{AuthIdentity, AuthMode, credential_hash};
+use crate::auth::{AuthIdentity, Role, Trust, credential_hash};
 use crate::error::HubError;
 use crate::net::ws::ws_handler;
 use crate::util::{ct_eq_str, now_ms};
 
 pub fn router(state: Arc<AppState>) -> Router {
+    let admin_routes = Router::new()
+        .route("/_admin/agents", get(admin::agents))
+        .route("/_admin/reload", post(admin::reload))
+        .route("/_admin/kick", post(admin::kick))
+        .route("/_admin/unkick", post(admin::unkick))
+        .route("/_admin/release", post(admin::release))
+        .route("/_admin/reset-session", post(admin::reset_session))
+        .route("/_admin/reissue-session", post(admin::reissue_session))
+        .route("/_admin/move", post(admin::move_agent))
+        .route("/_admin/launches/{launch_id}", get(admin::launch))
+        .route_layer(middleware::from_fn(admin_loopback));
+
     Router::new()
         .route("/health", get(health))
         .route("/api/agents", get(agents))
-        .route("/api/agents/{agent_id}/move", post(agents::move_agent))
         .route("/api/lookup", get(agents::lookup))
-        .route("/api/hosts", get(hosts::list_hosts))
-        .route("/api/hosts/{host_id}/launches", get(hosts::list_launches))
-        .route("/api/hosts/{host_id}/launches", post(hosts::launch))
-        .route(
-            "/api/hosts/{host_id}/launches/{launch_id}/stop",
-            post(hosts::stop),
-        )
-        .route("/api/agents/{agent_id}/wake", post(hosts::wake))
-        .route("/api/authorize/{agent_id}", post(agents::authorize))
-        .route(
-            "/api/authorize/{agent_id}/revoke",
-            post(agents::revoke_authorization),
-        )
-        .route("/api/enroll", post(credentials::enroll))
-        .route("/api/credentials/{agent_id}", delete(credentials::revoke))
-        .route(
-            "/api/credentials/{agent_id}/rotate",
-            post(credentials::rotate),
-        )
+        .route("/api/create", post(proxy_admin::create))
+        .route("/api/launches/{launch_id}/stop", post(proxy_admin::stop))
+        .route("/api/agents/{agent_id}/wake", post(proxy_admin::wake))
+        .merge(admin_routes)
         .route("/ws", get(ws_handler))
-        .route("/files", post(files::upload))
+        .route("/ws/proxy", get(crate::net::proxy_ws::proxy_ws_handler))
+        .route(
+            "/files",
+            post(files::upload).layer(DefaultBodyLimit::disable()),
+        )
         .route("/files/{file_id}", get(files::download))
         // Uploads stream with their own size cap; do not buffer bodies.
-        .layer(DefaultBodyLimit::disable())
         .fallback(fallback)
         .method_not_allowed_fallback(method_not_allowed)
         .with_state(state)
+}
+
+/// Operator endpoints are loopback-only, in addition to the admin secret.
+async fn admin_loopback(
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if !peer.ip().is_loopback() {
+        return error_response(&HubError::Unauthorized);
+    }
+    next.run(request).await
 }
 
 async fn fallback() -> Response {
@@ -99,9 +111,24 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     scheme.eq_ignore_ascii_case("bearer").then_some(credential)
 }
 
-/// Authenticate an HTTP bearer token. The v1 shared token is accepted only in
-/// `shared`/`dual` mode and acts as an admin (legacy full trust). In
-/// `per-agent` mode only a per-agent credential is accepted.
+/// A proxy-issued per-launch child token is a member identity, including on the
+/// HTTP file plane.
+fn launch_identity(state: &AppState, raw: &str) -> Option<AuthIdentity> {
+    let pepper = state.auth.read().ok()?.pepper.clone();
+    let hash = credential_hash(&pepper, raw);
+    state
+        .proxies
+        .launch_for_token_hash(&hash)
+        .map(|launch| AuthIdentity {
+            role: Role::Member,
+            agent_id: launch.agent_id,
+            shared: false,
+        })
+}
+
+/// Authenticate an HTTP bearer token. In `shared` the global token is the
+/// leader credential; in `credential` a role token is looked up in the config.
+/// Per-launch child tokens are accepted as members in both trust policies.
 pub(crate) async fn authenticate(
     state: &AppState,
     headers: &HeaderMap,
@@ -109,40 +136,38 @@ pub(crate) async fn authenticate(
     let Some(raw) = bearer_token(headers) else {
         return Err(HubError::Unauthorized);
     };
-    if state.cfg.auth_mode != AuthMode::PerAgent && ct_eq_str(raw, &state.cfg.token) {
-        return Ok(AuthIdentity::shared_admin());
+    let auth = state
+        .auth
+        .read()
+        .map_err(|_| HubError::Internal("auth state poisoned".to_string()))?;
+    match auth.trust {
+        Trust::Shared => {
+            if ct_eq_str(raw, &auth.token) {
+                return Ok(AuthIdentity::shared_leader());
+            }
+            drop(auth);
+            launch_identity(state, raw).ok_or(HubError::Unauthorized)
+        }
+        Trust::Credential => match auth.find_token(raw) {
+            Some(record) if record.revoked => Err(HubError::TokenRevoked),
+            Some(record) => Ok(AuthIdentity::from_token(record)),
+            None => {
+                drop(auth);
+                launch_identity(state, raw).ok_or(HubError::Unauthorized)
+            }
+        },
     }
-    if state.cfg.auth_mode == AuthMode::Shared {
-        return Err(HubError::Unauthorized);
-    }
-    let hash = credential_hash(&state.cfg.pepper, raw);
-    let record = state
-        .store
-        .credential_by_hash(&hash)
-        .await
-        .map_err(|err| {
-            tracing::error!(%err, "failed to look up credential");
-            HubError::Internal("credential lookup failed".to_string())
-        })?
-        .ok_or(HubError::Unauthorized)?;
-    if record.revoked {
-        return Err(HubError::CredentialRevoked);
-    }
-    if record.expires_at.is_some_and(|expires| expires <= now_ms()) {
-        return Err(HubError::CredentialExpired);
-    }
-    Ok(AuthIdentity::from_credential(&record))
 }
 
-pub(crate) async fn require_admin(
+pub(crate) async fn require_leader(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<AuthIdentity, HubError> {
     let identity = authenticate(state, headers).await?;
-    if identity.is_admin() {
+    if identity.is_leader() {
         Ok(identity)
     } else {
-        Err(HubError::NotAuthorized)
+        Err(HubError::NotLeader)
     }
 }
 

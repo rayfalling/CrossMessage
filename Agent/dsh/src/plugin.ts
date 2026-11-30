@@ -14,6 +14,7 @@ import type { HubClientLike, HubClientOptions, Logger } from "./client.js";
 import {
   buildInjection,
   envelopeSize,
+  isChildSessionAgent,
   sanitizeComponent,
 } from "./format.js";
 import { registerTools } from "./tools.js";
@@ -29,6 +30,7 @@ import type {
   DshStepDecision,
   DshToolContext,
   Envelope,
+  Role,
   RoomCursor,
 } from "./types.js";
 
@@ -47,25 +49,34 @@ const REPLAY_WATCHDOG_MS = 10_000;
 
 export interface PluginConfig {
   hub: string;
+  /** Shared global token or credential-mode role token (`cm2_...`). */
   token: string;
-  /** v2 per-agent credential; when set the client uses protocol 2. */
-  credential?: string;
-  /** Codec preference; defaults to msgpack+json with a credential. */
+  /** Wire protocol. Default 2; `1` is the legacy shared-trust fallback. */
+  protocol?: 1 | 2;
+  /** Ask for a lower role than the token grants (background sessions). */
+  requestedRole?: Role;
+  /** Headless binding proof issued by the Hub or injected by cm-proxy. */
+  sessionSecret?: string;
+  /** Codec preference; defaults to msgpack+json for protocol 2, else json. */
   codecs?: Codec[];
-  /** Rooms to join at registration (v2). */
+  /** Rooms to join at registration (protocol 2). */
   rooms?: string[];
   machine: string;
   harness: string;
   /** Short `name` component (`CM_AGENT`), when configured. */
   agentName?: string;
-  /** How long a send waits for a target-specific hub error (ms). */
+  /** v1 fallback only: how long a send waits for a target-specific hub error. */
   sendConfirmMs?: number;
+  /** Protocol 2: how long a send waits for a positive `send_result` (ms). */
+  sendResultTimeoutMs?: number;
   /** Wake an idle agent when a peer message arrives (default true). */
   push?: boolean;
 }
 
 /** Default send-confirmation window, matching the Claude adapter. */
 export const DEFAULT_SEND_CONFIRM_MS = 1000;
+/** Default positive `send_result` window (protocol 2). */
+export const DEFAULT_SEND_RESULT_TIMEOUT_MS = 5000;
 
 export interface DshPluginOptions {
   /** Explicit config; `undefined` reads the environment, `null` disables. */
@@ -89,6 +100,14 @@ export interface AgentState {
   cwd: string;
   name: string;
   address: string;
+  /** Effective role from the Hub, capped by lineage (v2). */
+  role: Role;
+  /** Locally requested role; `member` caps whatever the Hub sends. */
+  requestedRole: Role | null;
+  /** True for a teammate/subagent session (`parentSession`/`origin`/depth). */
+  child: boolean;
+  /** Headless binding proof, when one was configured or issued. */
+  sessionSecret: string | null;
   /** Buffered messages, oldest first, not yet injected/acked. */
   inbox: Envelope[];
   /** Approximate UTF-8 size of `inbox` (JSON encoding). */
@@ -167,14 +186,42 @@ function parsePush(raw: unknown): boolean {
 interface ConfigInput {
   hub?: unknown;
   token?: unknown;
-  credential?: unknown;
+  protocol?: unknown;
+  requestedRole?: unknown;
+  sessionSecret?: unknown;
   codecs?: unknown;
   rooms?: unknown;
   machine?: unknown;
   harness?: unknown;
   agentName?: unknown;
   sendConfirmMs?: unknown;
+  sendResultTimeoutMs?: unknown;
   push?: unknown;
+}
+
+function parseProtocol(raw: unknown): 1 | 2 {
+  if (typeof raw === "number") return raw === 1 ? 1 : 2;
+  if (typeof raw === "string") {
+    const value = raw.trim();
+    if (value === "1") return 1;
+    if (value === "2") return 2;
+  }
+  return 2;
+}
+
+function parseRole(raw: unknown): Role | undefined {
+  if (typeof raw !== "string") return undefined;
+  const value = raw.trim().toLowerCase();
+  return value === "member" || value === "leader" ? value : undefined;
+}
+
+function parseSendResultTimeoutMs(raw: unknown): number {
+  if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) return raw;
+  if (typeof raw === "string" && raw.trim().length > 0) {
+    const parsed = Number(raw.trim());
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_SEND_RESULT_TIMEOUT_MS;
 }
 
 function parseCodecs(raw: unknown): Codec[] | undefined {
@@ -203,11 +250,10 @@ function parseRooms(raw: unknown): string[] | undefined {
 
 function buildConfig(input: ConfigInput): PluginConfig | null {
   const hub = typeof input.hub === "string" ? input.hub.trim() : "";
-  const token = typeof input.token === "string" ? input.token : "";
-  const credential =
-    typeof input.credential === "string" ? input.credential.trim() : "";
-  if (hub.length === 0 || (token.length === 0 && credential.length === 0)) return null;
+  const token = typeof input.token === "string" ? input.token.trim() : "";
+  if (hub.length === 0 || token.length === 0) return null;
 
+  const protocol = parseProtocol(input.protocol);
   const machineRaw = typeof input.machine === "string" ? input.machine : "";
   const harnessRaw = typeof input.harness === "string" ? input.harness : "";
   const machine = sanitizeComponent(machineRaw || hostname(), "machine");
@@ -216,12 +262,18 @@ function buildConfig(input: ConfigInput): PluginConfig | null {
   const config: PluginConfig = {
     hub,
     token,
+    protocol,
     machine,
     harness,
     sendConfirmMs: parseSendConfirmMs(input.sendConfirmMs),
+    sendResultTimeoutMs: parseSendResultTimeoutMs(input.sendResultTimeoutMs),
     push: parsePush(input.push),
   };
-  if (credential.length > 0) config.credential = credential;
+  const requestedRole = parseRole(input.requestedRole);
+  if (requestedRole) config.requestedRole = requestedRole;
+  if (typeof input.sessionSecret === "string" && input.sessionSecret.trim().length > 0) {
+    config.sessionSecret = input.sessionSecret.trim();
+  }
   const codecs = parseCodecs(input.codecs);
   if (codecs) config.codecs = codecs;
   const rooms = parseRooms(input.rooms);
@@ -230,18 +282,21 @@ function buildConfig(input: ConfigInput): PluginConfig | null {
   return config;
 }
 
-/** Read `CM_HUB` / `CM_TOKEN` / `CM_CREDENTIAL` and identity variables. */
+/** Read `CM_HUB` / `CM_TOKEN` and the identity/protocol variables. */
 export function configFromEnv(env: NodeJS.ProcessEnv = process.env): PluginConfig | null {
   return buildConfig({
     hub: env.CM_HUB,
     token: env.CM_TOKEN,
-    credential: env.CM_CREDENTIAL,
+    protocol: env.CM_PROTOCOL,
+    requestedRole: env.CM_REQUESTED_ROLE,
+    sessionSecret: env.CM_SESSION_SECRET,
     codecs: env.CM_CODEC,
     rooms: env.CM_ROOMS,
     machine: env.CM_MACHINE,
     harness: env.CM_HARNESS,
     agentName: env.CM_AGENT,
     sendConfirmMs: env.CM_SEND_CONFIRM_MS,
+    sendResultTimeoutMs: env.CM_SEND_RESULT_TIMEOUT_MS,
     push: env.CM_PUSH,
   });
 }
@@ -257,13 +312,16 @@ export function configFromObject(input: unknown): PluginConfig | null {
   return buildConfig({
     hub: raw.hub,
     token: raw.token,
-    credential: raw.credential,
+    protocol: raw.protocol,
+    requestedRole: raw.requestedRole,
+    sessionSecret: raw.sessionSecret,
     codecs: raw.codecs,
     rooms: raw.rooms,
     machine: raw.machine,
     harness: raw.harness,
     agentName: raw.agentName,
     sendConfirmMs: raw.sendConfirmMs,
+    sendResultTimeoutMs: raw.sendResultTimeoutMs,
     push: raw.push,
   });
 }
@@ -507,6 +565,16 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     }
   }
 
+  /**
+   * Effective role = min(Hub role, local lineage/request).  A welcome without
+   * `role` (an older hub) grants leadership only on v1.
+   */
+  function effectiveRole(state: AgentState, frame: { protocol?: number; role?: Role }): Role {
+    if (state.child || state.requestedRole === "member") return "member";
+    if (frame.role === "member" || frame.role === "leader") return frame.role;
+    return frame.protocol === 1 ? "leader" : "member";
+  }
+
   function sessionStart(context: DshSessionHookContext): void {
     if (!config) return;
     const sessionId = sessionIdOf(context);
@@ -521,9 +589,22 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     const sessionCwd =
       typeof headerCwd === "string" && headerCwd.length > 0 ? headerCwd : cwd;
 
+    // Protocol v2 §6.6: a teammate/subagent session is a member by lineage,
+    // whatever role the profile token grants.
+    const child = isChildSessionAgent(agent);
+    const requestedRole: Role | null = child
+      ? "member"
+      : (config.requestedRole ?? null);
+
     const configuredName = config.agentName;
     const fallback = fallbackAgentName(sessionId);
-    const name = sanitizeComponent(configuredName ?? fallback, fallback);
+    let baseName = configuredName ?? fallback;
+    if (child && configuredName) {
+      // Teammates share the profile config; a per-session suffix keeps their
+      // addresses distinct (protocol v2 §6.6).
+      baseName = `${configuredName}-${sessionId.slice(-8)}`;
+    }
+    const name = sanitizeComponent(baseName, fallback);
 
     let state!: AgentState;
     let client: HubClientLike;
@@ -531,7 +612,10 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
       client = clientFactory({
         hub: config.hub,
         token: config.token,
-        credential: config.credential,
+        protocol: config.protocol,
+        requestedRole: requestedRole ?? undefined,
+        sessionSecret: config.sessionSecret,
+        sendResultTimeoutMs: config.sendResultTimeoutMs,
         codecs: config.codecs,
         rooms: config.rooms,
         session: sessionId,
@@ -557,7 +641,15 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
           if (!alreadyKnown) maybeWake(state);
         },
         onWelcome: (frame) => {
-          if (state) noteWelcome(state, frame.pending, logger);
+          if (!state) return;
+          noteWelcome(state, frame.pending, logger);
+          state.role = effectiveRole(state, frame);
+          if (
+            typeof frame.session_secret === "string" &&
+            frame.session_secret.length > 0
+          ) {
+            state.sessionSecret = frame.session_secret;
+          }
         },
         onPresence: (agents: AgentSummary[]) => {
           if (state) state.presence = agents;
@@ -583,6 +675,10 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
       cwd: sessionCwd,
       name,
       address: client.address,
+      role: requestedRole === "member" ? "member" : "leader",
+      requestedRole,
+      child,
+      sessionSecret: config.sessionSecret ?? null,
       inbox: [],
       inboxBytes: 0,
       seen: new Set(),

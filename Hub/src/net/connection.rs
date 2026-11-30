@@ -14,7 +14,9 @@ use uuid::Uuid;
 use sha2::{Digest, Sha256};
 
 use crate::AppState;
-use crate::auth::{AuthKind, AuthMode, CredentialRecord, Role, credential_hash};
+use crate::auth::{
+    AuthKind, Role, TokenRecord, Trust, credential_hash, ct_eq_hash, secret_hash, session_hash,
+};
 use crate::error::{ErrorCode, HubError};
 use crate::host::HostConnection;
 use crate::net::ws::{Outbound, writer};
@@ -54,15 +56,17 @@ pub async fn run(
         protocol,
         auth,
         host,
+        requested_role,
     } = accepted;
 
     let (tx, rx) = mpsc::channel(state.cfg.outbound_queue);
     let cancel = CancellationToken::new();
     let conn_id = Uuid::now_v7();
-    let (agent_id, entry) = match resolve_and_register(
+    let registered = match resolve_and_register(
         &state,
         &agent_info,
         &auth,
+        requested_role,
         protocol,
         codec,
         conn_id,
@@ -77,6 +81,13 @@ pub async fn run(
             return;
         }
     };
+    let agent_id = registered.id;
+    let entry = registered.entry.clone();
+    let token_id = match &auth {
+        AuthKind::Token(record) => Some(record.id),
+        AuthKind::Shared | AuthKind::Proxy(_) => None,
+    };
+    state.auth_conns.insert(conn_id, (agent_id, token_id));
 
     let persisted_rooms = match state.store.rooms_for(agent_id).await {
         Ok(rooms) => rooms,
@@ -106,7 +117,12 @@ pub async fn run(
         );
     }
 
-    let record = AgentRecord::from_info(agent_id, &agent_info);
+    let record = AgentRecord::from_info(agent_id, &agent_info)
+        .with_roles(entry.role, auth.token_role())
+        .with_binding(
+            registered.session_hash.clone(),
+            registered.session_secret_hash.clone(),
+        );
     if let Err(err) = state.store.remember_agent(record).await {
         tracing::warn!(%err, "failed to persist agent record");
     }
@@ -131,6 +147,9 @@ pub async fn run(
         agent_id,
         protocol,
         codec,
+        role: entry.role.effective(),
+        features: crate::protocol::v2_features(),
+        session_secret: registered.session_secret.clone(),
         agents: state.registry.summaries(),
         pending,
     };
@@ -256,15 +275,12 @@ async fn enqueue_replay(
 /// A reconnect takes over the previous live connection: the old socket is
 /// cancelled and removed, and the new one reuses the same id and inbox. Name
 /// routing therefore never becomes ambiguous because of a reconnect.
-fn resolve_address_id(state: &AppState, address: &str) -> Uuid {
-    match state.identities.get(address).map(|entry| *entry) {
-        Some(id) => id,
-        None => {
-            let id = Uuid::now_v7();
-            state.identities.insert(address.to_string(), id);
-            id
-        }
-    }
+struct Registered {
+    id: Uuid,
+    entry: Arc<AgentEntry>,
+    session_secret: Option<String>,
+    session_hash: Option<String>,
+    session_secret_hash: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -272,78 +288,140 @@ async fn resolve_and_register(
     state: &AppState,
     info: &AgentInfo,
     auth: &AuthKind,
+    requested_role: Option<Role>,
     protocol: u8,
     codec: Codec,
     conn_id: Uuid,
     tx: mpsc::Sender<Outbound>,
     cancel: CancellationToken,
-) -> Result<(Uuid, Arc<AgentEntry>), HelloFailure> {
+) -> Result<Registered, HelloFailure> {
     let address = info.address();
     let _gate = state.identity_gate.lock().await;
 
-    let credential = match auth {
-        AuthKind::Credential(record) => Some(record),
-        AuthKind::Shared => None,
+    let existing_id = state.identities.get(&address).map(|entry| *entry);
+    if let (Some(claimed), Some(current)) = (info.id, existing_id)
+        && claimed != current
+    {
+        return Err(HelloFailure::new(
+            ErrorCode::AddressInUse,
+            "address is bound to another agent",
+        ));
+    }
+
+    // A claimed id may move an existing binding to a new address (rename
+    // across reconnect). The session binding below is what authorizes it.
+    let id = match existing_id.or(info.id) {
+        Some(id) => id,
+        None => Uuid::now_v7(),
     };
 
-    // A bound credential owns the id; the address is mutable metadata. Only an
-    // unbound credential (first hello) falls back to the address map.
-    let id = match credential.and_then(|record| record.agent_id) {
-        Some(bound) => {
-            if info.id.is_some_and(|claimed| claimed != bound) {
+    let mut session_binding = None;
+    let mut secret_binding = None;
+    let mut issued_secret = None;
+
+    let trust = state
+        .auth
+        .read()
+        .map_err(|_| HelloFailure::new(ErrorCode::Internal, "auth state poisoned"))?
+        .trust;
+    if trust == Trust::Credential {
+        let pepper = state
+            .auth
+            .read()
+            .map_err(|_| HelloFailure::new(ErrorCode::Internal, "auth state poisoned"))?
+            .pepper
+            .clone();
+        session_binding = info
+            .session
+            .as_deref()
+            .map(|session| session_hash(&pepper, session));
+        secret_binding = info
+            .session_secret
+            .as_deref()
+            .map(|secret| secret_hash(&pepper, secret));
+
+        let existing = match state.store.get_agent(id).await {
+            Ok(record) => record,
+            Err(err) => {
+                tracing::error!(%err, "failed to load session binding");
                 return Err(HelloFailure::new(
-                    ErrorCode::CredentialMismatch,
-                    "agent id does not match the credential binding",
+                    ErrorCode::Internal,
+                    "failed to load session binding",
                 ));
             }
-            if let Some(existing) = state.identities.get(&address).map(|entry| *entry)
-                && existing != bound
+        };
+        if let Some(record) = existing {
+            let session_ok = record.session_hash.as_deref().is_some_and(|bound| {
+                session_binding
+                    .as_deref()
+                    .is_some_and(|proof| ct_eq_hash(proof, bound))
+            });
+            let secret_ok = record.session_secret_hash.as_deref().is_some_and(|bound| {
+                secret_binding
+                    .as_deref()
+                    .is_some_and(|proof| ct_eq_hash(proof, bound))
+            });
+            if record.address != address {
+                // A renamed reconnect must prove it belongs to the bound
+                // session before the address map moves. A bare public uuid is
+                // not proof.
+                if !(session_ok || secret_ok) {
+                    return Err(HelloFailure::new(
+                        ErrorCode::AddressInUse,
+                        "address migration requires the bound session proof",
+                    ));
+                }
+            }
+            if let Some(bound) = record.session_hash.as_deref() {
+                match session_binding.as_deref() {
+                    Some(proof) if ct_eq_hash(proof, bound) => {}
+                    _ => {
+                        return Err(HelloFailure::new(
+                            ErrorCode::AddressInUse,
+                            "address is bound to another session",
+                        ));
+                    }
+                }
+            }
+            if let Some(bound) = record.session_secret_hash.as_deref() {
+                match secret_binding.as_deref() {
+                    Some(proof) if ct_eq_hash(proof, bound) => {}
+                    _ => {
+                        return Err(HelloFailure::new(
+                            ErrorCode::SessionMismatch,
+                            "session secret does not match the binding",
+                        ));
+                    }
+                }
+            }
+            if session_binding.is_none() {
+                session_binding = record.session_hash.clone();
+            }
+            if secret_binding.is_none() {
+                secret_binding = record.session_secret_hash.clone();
+            }
+            // Move the address map if this is a rename-style reconnect, but
+            // only when the old address still belongs to this id.
+            if record.address != address
+                && state.identities.get(&record.address).map(|entry| *entry) == Some(id)
             {
-                return Err(HelloFailure::new(
-                    ErrorCode::CredentialMismatch,
-                    "address is bound to another agent",
-                ));
+                state.identities.remove(&record.address);
             }
-            bound
         }
-        None => resolve_address_id(state, &address),
-    };
-
-    if let Some(record) = credential {
-        if let Some(bound) = record.agent_id {
-            if let Some(bound_address) = record.address.as_deref()
-                && bound_address != address
-            {
-                // The stable-id claim is what makes a rename across reconnect
-                // safe. Without it, an address change is rejected.
-                if info.id != Some(bound) {
-                    return Err(HelloFailure::new(
-                        ErrorCode::CredentialMismatch,
-                        "address does not match the credential binding",
-                    ));
-                }
-                state.identities.remove(bound_address);
-                state.identities.insert(address.clone(), id);
-                if let Err(err) = state.store.update_credential_address(id, &address).await {
-                    tracing::error!(%err, "failed to update credential address");
-                    return Err(HelloFailure::new(
-                        ErrorCode::Internal,
-                        "failed to update credential address",
-                    ));
-                }
-            }
-        } else if let Err(err) = state
-            .store
-            .bind_credential(&record.hash, id, &address)
-            .await
-        {
-            tracing::error!(%err, "failed to bind credential");
-            return Err(HelloFailure::new(
-                ErrorCode::Internal,
-                "failed to bind credential",
-            ));
+        if session_binding.is_none() && secret_binding.is_none() {
+            let secret = crate::auth::new_token("cms_");
+            secret_binding = Some(secret_hash(&pepper, &secret));
+            issued_secret = Some(secret);
         }
     }
+
+    if state.kicks.contains_key(&address) || state.kicks.contains_key(&id.to_string()) {
+        return Err(HelloFailure::new(
+            ErrorCode::Kicked,
+            "this address was kicked by the operator",
+        ));
+    }
+    state.identities.insert(address.clone(), id);
 
     if let Some(previous) = state.registry.evict(id) {
         tracing::info!(
@@ -353,10 +431,7 @@ async fn resolve_and_register(
         );
     }
 
-    let role = match auth {
-        AuthKind::Shared => Role::Admin,
-        AuthKind::Credential(record) => record.role,
-    };
+    let role = auth.role().ceiling(requested_role);
     let entry = Arc::new(AgentEntry::new(
         conn_id,
         id,
@@ -370,7 +445,18 @@ async fn resolve_and_register(
         now_ms(),
     ));
     state.registry.insert(entry.clone());
-    Ok((id, entry))
+    if let AuthKind::Token(record) = auth {
+        state
+            .proxies
+            .link_token(&record.hmac_sha256, id, info.session.as_deref());
+    }
+    Ok(Registered {
+        id,
+        entry,
+        session_secret: issued_secret,
+        session_hash: session_binding,
+        session_secret_hash: secret_binding,
+    })
 }
 
 struct HelloFailure {
@@ -490,6 +576,7 @@ struct AcceptedHello {
     protocol: u8,
     auth: AuthKind,
     host: Option<HostRegistration>,
+    requested_role: Option<Role>,
 }
 
 async fn accept_hello(state: &AppState, hello: Hello) -> Result<AcceptedHello, HelloFailure> {
@@ -503,37 +590,45 @@ async fn accept_hello(state: &AppState, hello: Hello) -> Result<AcceptedHello, H
         ));
     }
 
-    let auth = if hello.protocol == PROTOCOL_VERSION {
-        if state.cfg.auth_mode == AuthMode::PerAgent {
-            return Err(HelloFailure::new(
-                ErrorCode::ProtocolMismatch,
-                "per-agent mode requires protocol 2",
-            ));
-        }
-        if hello.token.is_empty() || !ct_eq_str(&hello.token, &state.cfg.token) {
-            return Err(HelloFailure::new(ErrorCode::Unauthorized, "invalid token"));
-        }
-        AuthKind::Shared
-    } else if state.cfg.auth_mode != AuthMode::Shared && !hello.credential.is_empty() {
-        AuthKind::Credential(verify_credential(state, &hello.credential).await?)
-    } else if hello.token.is_empty()
-        || !ct_eq_str(&hello.token, &state.cfg.token)
-        || state.cfg.auth_mode == AuthMode::PerAgent
-    {
-        return Err(HelloFailure::new(
-            ErrorCode::Unauthorized,
-            "invalid credential",
-        ));
-    } else {
-        AuthKind::Shared
+    // The revision carries the secret in `token`. The legacy `credential`
+    // field is parsed for compatibility but ignored.
+    let raw_token = hello.token.as_str();
+
+    let (trust, shared_token) = {
+        let auth = state
+            .auth
+            .read()
+            .map_err(|_| HelloFailure::new(ErrorCode::Internal, "auth state poisoned"))?;
+        (auth.trust, auth.token.clone())
     };
 
-    if hello.protocol == PROTOCOL_VERSION_V2 && state.cfg.auth_mode == AuthMode::Shared {
-        return Err(HelloFailure::new(
-            ErrorCode::ProtocolMismatch,
-            "protocol 2 requires auth.mode dual or per-agent",
-        ));
-    }
+    let auth = match (hello.protocol, trust) {
+        (PROTOCOL_VERSION, Trust::Credential) => {
+            return Err(HelloFailure::new(
+                ErrorCode::ProtocolMismatch,
+                "credential trust requires protocol 2",
+            ));
+        }
+        (PROTOCOL_VERSION, Trust::Shared) | (PROTOCOL_VERSION_V2, Trust::Shared) => {
+            if !raw_token.is_empty() && ct_eq_str(raw_token, &shared_token) {
+                AuthKind::Shared
+            } else if let Some(record) = launch_token(state, raw_token, &hello.agent.address()) {
+                // A proxy-issued child token is always a member, even in
+                // shared mode. This is what keeps host-launched children from
+                // inheriting the leader role.
+                AuthKind::Token(record)
+            } else {
+                return Err(HelloFailure::new(ErrorCode::Unauthorized, "invalid token"));
+            }
+        }
+        (PROTOCOL_VERSION_V2, Trust::Credential) => {
+            if raw_token.is_empty() {
+                return Err(HelloFailure::new(ErrorCode::Unauthorized, "invalid token"));
+            }
+            AuthKind::Token(verify_token(state, raw_token, &hello.agent.address())?)
+        }
+        _ => unreachable!("protocol version already validated"),
+    };
 
     let codec = Codec::negotiate(&hello.codecs)
         .map_err(|message| HelloFailure::new(ErrorCode::UnsupportedCodec, message))?;
@@ -543,78 +638,63 @@ async fn accept_hello(state: &AppState, hello: Hello) -> Result<AcceptedHello, H
         validate_room_name(room)
             .map_err(|message| HelloFailure::new(ErrorCode::InvalidFrame, message))?;
     }
-    if let Some(host) = &hello.host {
-        let role = match &auth {
-            AuthKind::Shared => Role::Admin,
-            AuthKind::Credential(record) => record.role,
-        };
-        if !matches!(role, Role::Host | Role::Admin) {
-            return Err(HelloFailure::new(
-                ErrorCode::NotAuthorized,
-                "host registration requires a host or admin credential",
-            ));
-        }
-        if hello.protocol < PROTOCOL_VERSION_V2 {
-            return Err(HelloFailure::new(
-                ErrorCode::ProtocolMismatch,
-                "host registration requires protocol 2",
-            ));
-        }
-        for template in &host.templates {
-            validate_agent_info(&AgentInfo {
-                machine: template.machine.clone(),
-                harness: template.harness.clone(),
-                name: template.name.clone(),
-                id: None,
-                rooms: Vec::new(),
-                session: None,
-                cwd: None,
-                ip: None,
-                port: None,
-                caps: Vec::new(),
-            })
-            .map_err(|message| HelloFailure::new(ErrorCode::InvalidFrame, message))?;
-            for room in &template.rooms {
-                validate_room_name(room)
-                    .map_err(|message| HelloFailure::new(ErrorCode::InvalidFrame, message))?;
-            }
-        }
+    if hello.host.is_some() {
+        return Err(HelloFailure::new(
+            ErrorCode::InvalidFrame,
+            "host registration was removed in the v2 revision; use cm-proxy",
+        ));
     }
     Ok(AcceptedHello {
         codec,
         agent: hello.agent,
         protocol: hello.protocol,
         auth,
-        host: hello.host,
+        host: None,
+        requested_role: hello.requested_role,
     })
 }
 
-async fn verify_credential(
-    state: &AppState,
-    credential: &str,
-) -> Result<CredentialRecord, HelloFailure> {
-    let hash = credential_hash(&state.cfg.pepper, credential);
-    match state.store.credential_by_hash(&hash).await {
-        Ok(Some(record)) if record.revoked => Err(HelloFailure::new(
-            ErrorCode::CredentialRevoked,
-            "credential revoked",
-        )),
-        Ok(Some(record)) if record.expires_at.is_some_and(|expires| expires <= now_ms()) => Err(
-            HelloFailure::new(ErrorCode::CredentialExpired, "credential expired"),
-        ),
-        Ok(Some(record)) => Ok(record),
-        Ok(None) => Err(HelloFailure::new(
-            ErrorCode::Unauthorized,
-            "invalid credential",
-        )),
-        Err(err) => {
-            tracing::error!(%err, "failed to look up credential");
-            Err(HelloFailure::new(
-                ErrorCode::Internal,
-                "credential lookup failed",
-            ))
-        }
+/// Verify a role token against the configured token records. The raw token is
+/// never stored; only its HMAC under the server pepper is compared.
+fn launch_token(state: &AppState, raw: &str, address: &str) -> Option<TokenRecord> {
+    if raw.is_empty() {
+        return None;
     }
+    let pepper = state.auth.read().ok()?.pepper.clone();
+    let hash = credential_hash(&pepper, raw);
+    let launch = state.proxies.launch_for_token_hash(&hash)?;
+    if launch.state == crate::proxy::Lifecycle::Failed {
+        return None;
+    }
+    // The child token is scoped to the launch identity; it cannot be used to
+    // register an arbitrary address.
+    if format!("{}/{}/{}", launch.machine, launch.harness, launch.name) != address {
+        return None;
+    }
+    Some(TokenRecord {
+        id: launch.launch_id,
+        role: Role::Member,
+        hmac_sha256: hash,
+        revoked: false,
+    })
+}
+
+fn verify_token(state: &AppState, raw: &str, address: &str) -> Result<TokenRecord, HelloFailure> {
+    let auth_state = state
+        .auth
+        .read()
+        .map_err(|_| HelloFailure::new(ErrorCode::Internal, "auth state poisoned"))?;
+    if let Some(record) = auth_state.find_token(raw) {
+        if record.revoked {
+            return Err(HelloFailure::new(ErrorCode::TokenRevoked, "token revoked"));
+        }
+        return Ok(record.clone());
+    }
+    drop(auth_state);
+    if let Some(record) = launch_token(state, raw, address) {
+        return Ok(record);
+    }
+    Err(HelloFailure::new(ErrorCode::Unauthorized, "invalid token"))
 }
 
 async fn handle_message(state: &Arc<AppState>, entry: &Arc<AgentEntry>, message: Message) -> bool {
@@ -1077,20 +1157,42 @@ async fn handle_rename(
         } else {
             state.identities.remove(&previous_address);
             state.identities.insert(address.clone(), entry.id);
-            let record = AgentRecord::from_info(entry.id, &info);
-            let stored = state
-                .store
-                .remember_agent(record)
-                .await
-                .map_err(|err| HubError::Internal(err.to_string()));
-            let updated = state
-                .store
-                .update_credential_address(entry.id, &address)
-                .await
-                .map_err(|err| HubError::Internal(err.to_string()));
-            match (stored, updated) {
-                (Ok(()), Ok(())) => Ok(()),
-                (Err(err), _) | (_, Err(err)) => Err(err),
+            match state.store.get_agent(entry.id).await {
+                Err(err) => Err(HubError::Internal(err.to_string())),
+                Ok(existing) => {
+                    let mut record = existing.unwrap_or_else(|| {
+                        AgentRecord::from_info(entry.id, &info).with_roles(entry.role, Role::Member)
+                    });
+                    // Rename updates only the address metadata; the session
+                    // binding, role, and canonical flag must survive.
+                    record.address = address.clone();
+                    record.machine = info.machine.clone();
+                    record.harness = info.harness.clone();
+                    record.name = info.name.clone();
+                    record.last_seen = now_ms();
+                    let stored = state
+                        .store
+                        .remember_agent(record)
+                        .await
+                        .map_err(|err| HubError::Internal(err.to_string()));
+                    let updated = state
+                        .store
+                        .update_credential_address(entry.id, &address)
+                        .await
+                        .map_err(|err| HubError::Internal(err.to_string()));
+                    if stored.is_ok() {
+                        state.proxies.update_launch_identity(
+                            entry.id,
+                            &info.machine,
+                            &info.harness,
+                            &info.name,
+                        );
+                    }
+                    match (stored, updated) {
+                        (Ok(()), Ok(())) => Ok(()),
+                        (Err(err), _) | (_, Err(err)) => Err(err),
+                    }
+                }
             }
         }
     };
@@ -1171,21 +1273,6 @@ async fn handle_lookup(
         );
         return;
     }
-    let authorized = match entry.role {
-        Role::Admin | Role::Host => true,
-        Role::Agent => match state.store.authorization_for(entry.id).await {
-            Ok(Some(record)) => record.is_active(),
-            Ok(None) => false,
-            Err(err) => {
-                tracing::error!(%err, "failed to check authorization");
-                false
-            }
-        },
-    };
-    if !authorized {
-        send_error(entry, HubError::NotAuthorized);
-        return;
-    }
 
     let mut probe = entry.info.clone();
     probe.name = name.clone();
@@ -1212,7 +1299,7 @@ async fn handle_lookup(
         .filter(|record| since.is_none_or(|since| record.last_seen >= since))
         .filter(|record| until.is_none_or(|until| record.last_seen <= until))
         .map(|record| {
-            let (wakeable, host) = crate::host::wake_metadata(state, record.id);
+            let (wakeable, host) = crate::proxy::wake_metadata(&state.proxies, record.id);
             LookupMatch {
                 online: state.registry.get(record.id).is_some(),
                 id: record.id,
@@ -1220,6 +1307,7 @@ async fn handle_lookup(
                 machine: record.machine,
                 harness: record.harness,
                 name: record.name,
+                role: record.role.effective(),
                 wakeable,
                 host,
                 last_seen: record.last_seen,
@@ -1427,6 +1515,7 @@ pub(crate) async fn cleanup(state: &Arc<AppState>, entry: &Arc<AgentEntry>) {
         return;
     }
     entry.cancel.cancel();
+    state.auth_conns.remove(&entry.conn_id);
     let _ = state.registry.disconnect(entry.id, entry.conn_id);
 
     let _gate = state.identity_gate.lock().await;

@@ -1,6 +1,6 @@
 # Security
 
-CrossMessage is a coordination bus for AI coding agents, not a security boundary between mutually distrusting parties. This document states the threat model and the controls the Hub applies. It describes the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)); the current implementation still follows the earlier v2 draft and is being updated.
+CrossMessage is a coordination bus for AI coding agents, not a security boundary between mutually distrusting parties. This document states the threat model and the controls the Hub applies. It describes the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)), which is implemented on the `v2` branch; single-machine tests pass and two-machine validation is pending.
 
 ## Trust model
 

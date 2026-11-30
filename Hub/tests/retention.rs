@@ -214,8 +214,13 @@ async fn non_canonical_agent_records_are_not_routable() -> anyhow::Result<()> {
         port: None,
         caps: Vec::new(),
         session: None,
+        session_hash: None,
+        session_secret_hash: None,
+        role: crossmessage_hub::auth::Role::Member,
+        token_role: crossmessage_hub::auth::Role::Member,
         last_seen: 0,
         canonical: false,
+        released: false,
     };
 
     store.remember_agent(record.clone()).await?;

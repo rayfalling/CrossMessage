@@ -1,4 +1,4 @@
-# CrossMessage Hub example configuration.
+# CrossMessage Hub example configuration (v2 trust-model revision).
 #
 # Precedence: CLI flags > environment (CM_HUB_TOKEN) > this file > built-in defaults.
 # Paths are relative to the process working directory unless absolute.
@@ -8,27 +8,33 @@ bind = "127.0.0.1:8787"
 data_dir = "Hub/data"
 
 [auth]
-# shared   = v1 shared token only
-# dual     = shared token for v1 plus per-agent credentials (30-day migration)
-# per-agent = protocol 2 only; shared token is ignored
-mode = "shared"
-# PLACEHOLDER ONLY. Generate a real token, e.g. `openssl rand -hex 32`,
-# and prefer supplying it via CM_HUB_TOKEN instead of committing it.
+# shared     = one global token; every connection is a leader (trusted LAN).
+# credential = CLI-issued role tokens; the token role is a ceiling.
+trust = "shared"
+
+# Shared mode: replace this placeholder (e.g. `openssl rand -hex 32`) or set
+# CM_HUB_TOKEN. Keep it out of version control.
 token = "REPLACE_ME_WITH_A_LONG_RANDOM_TOKEN"
 
-# Required for dual/per-agent. Keep it out of the database and version control;
-# losing or changing it invalidates every per-agent credential.
+# Credential mode requires a server-side pepper (at least 16 characters).
+# Losing or changing it invalidates every token verifier and session binding.
 # pepper = "REPLACE_ME_WITH_A_LONG_RANDOM_PEPPER"
-# Online enrollment is opt-in. Prefer static credentials for a fixed fleet.
-# enrollment = false
 
-# A static per-agent credential (verify with
-# `cm-hub --config Hub/hub.example.toml credential --address ...`).
-# [[auth.credentials]]
-# address = "workstation-01/claude-code/builder"
-# role = "agent"          # agent | host | admin
+# Role tokens and proxy tokens are issued only by `cmctl`; the raw values are
+# shown once and never stored here. Examples:
+#
+# [[auth.tokens]]
+# id = "0192f3a4-9999-7abc-8def-0123456789ab"
+# role = "member"                 # member | leader
 # hmac_sha256 = "<64 lowercase hex>"
-# expires_at = 1763912945123  # optional epoch milliseconds
+# revoked = false
+#
+# [[auth.proxies]]
+# id = "0192f3a4-7777-7abc-8def-0123456789ab"
+# machine = "linux-01"
+# machine_code = "<stable machine fingerprint>"
+# hmac_sha256 = "<64 lowercase hex>"
+# revoked = false
 
 [limits]
 max_message_bytes = 1048576      # 1 MiB per WebSocket frame

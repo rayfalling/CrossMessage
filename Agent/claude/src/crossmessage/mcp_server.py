@@ -30,13 +30,15 @@ from .inbox_socket import InboxSocket
 from .protocol import (
     CrossMessageError,
     Identity,
-    PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2,
     UNTRUSTED_MESSAGE_PREFIX,
     codecs_from_env,
-    credential_from_env,
     hub_from_env,
     identity_from_env,
+    protocol_from_env,
+    requested_role_from_env,
     rooms_from_env,
+    session_id_from_env,
     token_from_env,
     validate_message_id,
     validate_room_name,
@@ -158,6 +160,7 @@ server = MCPServer("crossmessage", instructions=INSTRUCTIONS)
 class Runtime:
     identity: Identity | None = None
     hub: str = ""
+    protocol: int = PROTOCOL_VERSION_V2
     spool: Spool | None = None
     client: HubClient | None = None
     inbox: InboxSocket | None = None
@@ -249,7 +252,9 @@ class Runtime:
     def describe(self) -> dict[str, Any]:
         info: dict[str, Any] = {
             "hub": self.hub,
-            "protocol": PROTOCOL_VERSION,
+            "protocol": (
+                self.client.protocol if self.client is not None else self.protocol
+            ),
             "spool_dir": str(self.spool.root) if self.spool is not None else None,
             "configured": self.config_error is None,
             "push": {
@@ -305,10 +310,16 @@ def _build_runtime() -> Runtime:
         runtime.spool = Spool(default_spool_dir(identity, env))
     except OSError as exc:
         runtime.spool_error = f"cannot create spool directory: {exc}"
+    try:
+        protocol = protocol_from_env(env)
+        requested_role = requested_role_from_env(env)
+    except CrossMessageError as exc:
+        runtime.config_error = f"invalid protocol configuration: {exc}"
+        return runtime
+    runtime.protocol = protocol
     token = token_from_env(env)
-    credential = credential_from_env(env)
-    if not token and not credential:
-        runtime.config_error = "CM_CREDENTIAL or CM_TOKEN is not set"
+    if not token:
+        runtime.config_error = "CM_TOKEN is not set"
     else:
         try:
             runtime.client = HubClient(
@@ -316,8 +327,11 @@ def _build_runtime() -> Runtime:
                 token,
                 identity,
                 on_message=runtime.record_message,
-                credential=credential,
-                codecs=codecs_from_env(env, credential=credential),
+                protocol=protocol,
+                requested_role=requested_role,
+                session=session_id_from_env(env),
+                session_secret=env.get("CM_SESSION_SECRET") or None,
+                codecs=codecs_from_env(env, protocol=protocol),
                 rooms=rooms_from_env(env),
             )
         except CrossMessageError as exc:
@@ -344,6 +358,16 @@ def _require_client(runtime: Runtime) -> HubClient:
     if runtime.client is None:
         raise CrossMessageError("config", "hub client is not configured (set CM_TOKEN)")
     return runtime.client
+
+
+def _require_leader_client(runtime: Runtime, action: str) -> HubClient:
+    client = _require_client(runtime)
+    if getattr(client, "role", None) != "leader":
+        role = getattr(client, "role", None) or "unknown"
+        raise CrossMessageError(
+            "not_leader", f"role {role} cannot {action}; only a leader may do that"
+        )
+    return client
 
 
 def _require_spool(runtime: Runtime) -> Spool:
@@ -548,10 +572,10 @@ async def cm_list_agents(filter: str = "") -> str:
         "default; set \"false\" for an ephemeral direct message. Room messages are "
         "always acknowledged and broadcast is online-only. A target-specific hub "
         "`name:short` also resolves through lookup and requires exactly one "
-        "match; `ambiguous_name` lists the candidates. With a v2 credential the "
-        "tool returns the hub's positive `send_result`; a rejected result is an "
-        "`error:` string. The v1 shared-token path reports `sent` after observing "
-        "no target-specific error. " + SECURITY_NOTE
+        "match; `ambiguous_name` lists the candidates. Protocol 2 returns the "
+        "hub's positive `send_result`; a timeout is reported as `unknown`, "
+        "never `sent`. The legacy v1 shared-token path reports `sent` after "
+        "observing no target-specific error. " + SECURITY_NOTE
     )
 )
 async def cm_send(
@@ -574,8 +598,11 @@ async def cm_send(
         )
         if result is None:
             return "sent"
+        status = "accepted"
+        if isinstance(result, Mapping):
+            status = str(result.get("status") or status)
         return json.dumps(
-            {"status": "sent", "send_result": result},
+            {"status": status, "send_result": result},
             ensure_ascii=False,
             indent=2,
         )
@@ -639,6 +666,56 @@ async def cm_lookup(
             since=since_value,
             until=until_value,
         )
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    except Exception as exc:  # noqa: BLE001
+        return _tool_error(exc)
+
+
+@server.tool(
+    description=(
+        "Create a session on a machine through its cm-proxy (leader only). "
+        "`machine` and `harness` select the target proxy; `cwd` is the new "
+        "session's working directory; `prompt` is its first task; `rooms` is an "
+        "optional comma-separated room list. A member connection or a Task "
+        "subagent gets a not_leader error. " + SECURITY_NOTE
+    )
+)
+async def cm_create(
+    machine: str,
+    harness: str,
+    cwd: str,
+    prompt: str,
+    rooms: str = "",
+) -> str:
+    runtime = _get_runtime()
+    try:
+        client = _require_leader_client(runtime, "create a session")
+        room_list = [room.strip() for room in rooms.split(",") if room.strip()]
+        result = await client.create(
+            machine=machine,
+            harness=harness,
+            cwd=cwd,
+            prompt=prompt,
+            rooms=room_list,
+        )
+        return json.dumps(result, ensure_ascii=False, indent=2)
+    except Exception as exc:  # noqa: BLE001
+        return _tool_error(exc)
+
+
+@server.tool(
+    description=(
+        "Wake an offline, wakeable agent through its machine's cm-proxy (leader "
+        "only). `address_or_id` accepts a full machine/harness/name address, a "
+        "short name, or id:<uuid>. A member connection or a Task subagent gets a "
+        "not_leader error. " + SECURITY_NOTE
+    )
+)
+async def cm_wake(address_or_id: str) -> str:
+    runtime = _get_runtime()
+    try:
+        client = _require_leader_client(runtime, "wake an agent")
+        result = await client.wake(address_or_id)
         return json.dumps(result, ensure_ascii=False, indent=2)
     except Exception as exc:  # noqa: BLE001
         return _tool_error(exc)
@@ -750,19 +827,21 @@ async def cm_send_file(path: str, to: str) -> str:
         source = _resolve_path(path)
         result = await client.send_file(source, to)
         file_meta = result.get("file", {})
-        return json.dumps(
-            {
-                "status": "sent",
-                "to": to,
-                "target": result.get("target"),
-                "path": str(source.resolve()),
-                "file_id": file_meta.get("file_id"),
-                "name": file_meta.get("name"),
-                "size": file_meta.get("size"),
-                "sha256": file_meta.get("sha256"),
-            },
-            ensure_ascii=False,
-        )
+        payload: dict[str, Any] = {
+            "status": "sent",
+            "to": to,
+            "target": result.get("target"),
+            "path": str(source.resolve()),
+            "file_id": file_meta.get("file_id"),
+            "name": file_meta.get("name"),
+            "size": file_meta.get("size"),
+            "sha256": file_meta.get("sha256"),
+        }
+        send_result = result.get("send_result")
+        if isinstance(send_result, Mapping):
+            payload["send_result"] = dict(send_result)
+            payload["status"] = str(send_result.get("status") or "accepted")
+        return json.dumps(payload, ensure_ascii=False)
     except Exception as exc:  # noqa: BLE001
         return _tool_error(exc)
 

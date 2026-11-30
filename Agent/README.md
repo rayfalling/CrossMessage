@@ -2,7 +2,7 @@
 
 Adapters connect a host agent (Claude Code, DeepSeek Harness, or another CLI) to a CrossMessage Hub and expose the bus as tools plus, where the host supports it, push or hook-driven delivery.
 
-Status: both v1 adapters are **implemented and validated** (2026-11-29: Claude Code on Windows and Linux through a reverse SSH tunnel; DSH desktop on Windows against Claude Code on Linux). The **v2 trust-model revision (2026-11-30)** is the target design on the `v2` branch: trust policies, member/leader roles, session-bound identity, child-session downgrade, and `cm-proxy`/`cmctl`. The adapters still implement the earlier v2 draft; their update is pending. Normative design: [`../protocol/v2.md`](../protocol/v2.md).
+Status: both v1 adapters are **implemented and validated** (2026-11-29: Claude Code on Windows and Linux through a reverse SSH tunnel; DSH desktop on Windows against Claude Code on Linux). The **v2 trust-model revision (2026-11-30)** is **implemented**: trust policies, member/leader roles, session-bound identity, child-session downgrade, and `cm-proxy`/`cmctl`. Both adapters pass their unit and single-machine integration suites; two-machine validation of the revision is pending. Normative design: [`../protocol/v2.md`](../protocol/v2.md).
 
 | Directory | Host | Implementation | Build | Inbox |
 |-----------|------|----------------|-------|-------|
@@ -80,7 +80,7 @@ Both adapters read the same variables:
 | `CM_PUSH` | Claude: `auto` / `socket` / `hook` / `off`. DSH: on by default; `off`/`false`/`0`/`no`/`hook` disables idle wake |
 | `CM_SEND_RESULT_TIMEOUT_MS` | How long a send waits for `send_result` (default 5000); a timeout is `unknown`, never `sent` |
 | `CM_SEND_CONFIRM_MS` | v1 fallback only |
-| `CM_CREDENTIAL` | **Removed in the revision.** The current code still uses it for the old per-agent credential; it becomes `CM_TOKEN` with a role token |
+| `CM_CREDENTIAL` | **Removed.** Use `CM_TOKEN` with a role token (`cm2_...`) in credential mode |
 | `CM_CODEC` | Optional codec pin: `json` or `msgpack` |
 | `CM_ROOMS` | Comma-separated rooms to join at registration |
 

@@ -14,8 +14,10 @@ from crossmessage import mcp_server
 from crossmessage.mcp_server import (
     Runtime,
     _ack_consumed,
+    cm_create,
     cm_fetch_file,
     cm_inbox,
+    cm_wake,
     configure_logging,
     spool_poller,
 )
@@ -304,3 +306,68 @@ def test_runtime_describe_reports_push_mode(tmp_path: Path) -> None:
     runtime.push_mode = "hook"
     info = runtime.describe()
     assert info["push"] == {"mode": "hook", "socket": False}
+    assert info["protocol"] == 2
+
+
+class FakeLeaderClient:
+    """Minimal client surface for the leader-only HTTP tools."""
+
+    def __init__(self, role: str = "leader") -> None:
+        self.role = role
+        self.protocol = 2
+        self.features = ["create", "wake"]
+        self.created: list[dict] = []
+        self.woken: list[str] = []
+
+    async def create(self, **kwargs):
+        self.created.append(kwargs)
+        return {
+            "launch_id": "0192f3a4-7777-7abc-8def-0123456789ab",
+            "state": "accepted",
+        }
+
+    async def wake(self, address_or_id: str):
+        self.woken.append(address_or_id)
+        return {"launch_id": "0192f3a4-7777-7abc-8def-0123456789ab"}
+
+
+async def test_cm_create_and_cm_wake_call_the_hub_for_a_leader(
+    monkeypatch, tmp_path: Path
+) -> None:
+    runtime = _runtime(Spool(tmp_path / "spool"))
+    client = FakeLeaderClient()
+    runtime.client = client
+    monkeypatch.setattr(mcp_server, "_runtime", runtime)
+
+    created = await cm_create(
+        "linux-01", "claude-code", "/srv/jobs/42", "review the patch", "build, ops"
+    )
+    payload = json.loads(created)
+    assert payload["state"] == "accepted"
+    assert client.created == [
+        {
+            "machine": "linux-01",
+            "harness": "claude-code",
+            "cwd": "/srv/jobs/42",
+            "prompt": "review the patch",
+            "rooms": ["build", "ops"],
+        }
+    ]
+
+    woken = await cm_wake("linux-01/claude-code/job-42")
+    assert json.loads(woken)["launch_id"]
+    assert client.woken == ["linux-01/claude-code/job-42"]
+
+
+async def test_cm_create_and_cm_wake_report_not_leader_for_members(
+    monkeypatch, tmp_path: Path
+) -> None:
+    runtime = _runtime(Spool(tmp_path / "spool"))
+    runtime.client = FakeLeaderClient(role="member")
+    monkeypatch.setattr(mcp_server, "_runtime", runtime)
+
+    created = await cm_create("m", "claude-code", "/work", "hi")
+    assert created.startswith("error: not_leader:")
+
+    woken = await cm_wake("id:0192f3a4-1111-7abc-8def-0123456789ab")
+    assert woken.startswith("error: not_leader:")

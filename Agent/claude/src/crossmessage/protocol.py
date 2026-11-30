@@ -1,12 +1,16 @@
-"""CrossMessage protocol v1 helpers.
+"""CrossMessage protocol helpers (v1 and v2).
 
 Pure, dependency-free functions and value objects for building client frames,
 parsing targets, validating identities/rooms, and formatting envelopes for the
 agent-facing hook context.
 
-The wire format is defined by ``protocol/v1.md`` at the repository root.  This
-module intentionally keeps the rules close to that document so the Python
-adapter cannot silently drift.
+The wire format is defined by ``protocol/v1.md`` and ``protocol/v2.md`` at the
+repository root.  This module intentionally keeps the rules close to those
+documents so the Python adapter cannot silently drift.
+
+The trust-model revision (2026-11-30) removes the per-agent ``credential``
+field: ``CM_TOKEN`` carries either the shared global token or a role token, and
+protocol 2 is used under both trust policies.
 """
 
 from __future__ import annotations
@@ -183,6 +187,7 @@ class Identity:
         agent_id: str | None = None,
         rooms: Sequence[str] | None = None,
         session: str | None = None,
+        session_secret: str | None = None,
     ) -> dict[str, Any]:
         agent: dict[str, Any] = {
             "machine": self.machine,
@@ -200,6 +205,8 @@ class Identity:
             agent["rooms"] = list(rooms)
         if session:
             agent["session"] = session
+        if session_secret:
+            agent["session_secret"] = session_secret
         return agent
 
 
@@ -231,9 +238,31 @@ def identity_from_env(
     harness = env.get("CM_HARNESS") or DEFAULT_HARNESS
     name = env.get("CM_AGENT") or ""
     if not name:
-        workdir = cwd or env.get("CLAUDE_PROJECT_DIR") or os.getcwd()
+        workdir = (
+            cwd
+            or env.get("CM_CWD")
+            or env.get("CLAUDE_PROJECT_DIR")
+            or os.getcwd()
+        )
         name = derive_agent_name(workdir)
-    return Identity(machine=machine, harness=harness, name=name, cwd=cwd or env.get("CLAUDE_PROJECT_DIR") or os.getcwd())
+    if _session_kind_is_child(env):
+        # A background/split-pane session is a separate process that inherits
+        # the same CM_AGENT. Give it a per-session suffix so teammates in one
+        # workspace do not fight over one address (protocol v2 §6.6).
+        session = (
+            env.get("CM_SESSION_ID")
+            or env.get("CLAUDE_CODE_SESSION_ID")
+            or ""
+        ).strip()
+        if session:
+            suffix = hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
+            name = f"{name}-{suffix}"[:64]
+    return Identity(
+        machine=machine,
+        harness=harness,
+        name=name,
+        cwd=cwd or env.get("CM_CWD") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd(),
+    )
 
 
 def hub_from_env(env: Mapping[str, str] | None = None) -> str:
@@ -242,15 +271,82 @@ def hub_from_env(env: Mapping[str, str] | None = None) -> str:
 
 
 def token_from_env(env: Mapping[str, str] | None = None) -> str:
+    """The hub token: the shared global token or a credential-mode role token."""
+
     env = os.environ if env is None else env
     return env.get("CM_TOKEN") or ""
 
 
-def credential_from_env(env: Mapping[str, str] | None = None) -> str:
-    """v2 per-agent credential (``cm2_...``). Empty means v1 shared token."""
+def protocol_from_env(env: Mapping[str, str] | None = None) -> int:
+    """Protocol version to offer.
+
+    Protocol 2 is used under both trust policies.  ``CM_PROTOCOL=1`` is the
+    legacy escape hatch for a pre-revision hub in ``shared``; ``credential``
+    rejects v1 with ``protocol_mismatch``.
+    """
 
     env = os.environ if env is None else env
-    return env.get("CM_CREDENTIAL") or ""
+    raw = (env.get("CM_PROTOCOL") or "").strip()
+    if not raw:
+        return PROTOCOL_VERSION_V2
+    if raw in {"1", str(PROTOCOL_VERSION)}:
+        return PROTOCOL_VERSION
+    if raw == "2":
+        return PROTOCOL_VERSION_V2
+    raise CrossMessageError("config", "CM_PROTOCOL must be 1 or 2")
+
+
+# Session kinds that are separate cooperative sessions rather than the user's
+# main interactive session.  Background/split-pane sessions must request
+# ``member`` so they can never create or wake sessions.
+_INTERACTIVE_SESSION_KINDS = frozenset(
+    {"", "main", "interactive", "foreground", "fg", "session"}
+)
+
+
+def _session_kind_is_child(env: Mapping[str, str]) -> bool:
+    kind = (env.get("CLAUDE_CODE_SESSION_KIND") or "").strip().lower()
+    return bool(kind) and kind not in _INTERACTIVE_SESSION_KINDS
+
+
+def requested_role_from_env(
+    env: Mapping[str, str] | None = None,
+) -> str | None:
+    """Role this connection asks for, always at or below the token's role.
+
+    Priority: a Claude Code background/split-pane session kind forces
+    ``member``; otherwise ``CM_REQUESTED_ROLE`` (``member``/``leader``) is used.
+    Claude Code Task subagents share the parent process and connection, so their
+    downgrade is enforced by the ``PreToolUse`` hook instead.
+    """
+
+    env = os.environ if env is None else env
+    if _session_kind_is_child(env):
+        return "member"
+    raw = (env.get("CM_REQUESTED_ROLE") or "").strip().lower()
+    if not raw:
+        return None
+    if raw not in {"member", "leader"}:
+        raise CrossMessageError(
+            "config", "CM_REQUESTED_ROLE must be member or leader"
+        )
+    return raw
+
+
+def session_id_from_env(env: Mapping[str, str] | None = None) -> str | None:
+    """The host's stable session id, if the harness exposes one.
+
+    ``CM_SESSION_ID`` is the adapter/proxy override; Claude Code exports
+    ``CLAUDE_CODE_SESSION_ID`` for interactive sessions.  Headless runs without
+    either persist a locally generated id (see the client).
+    """
+
+    env = os.environ if env is None else env
+    for name in ("CM_SESSION_ID", "CLAUDE_CODE_SESSION_ID"):
+        value = (env.get(name) or "").strip()
+        if value:
+            return value
+    return None
 
 
 def rooms_from_env(env: Mapping[str, str] | None = None) -> list[str]:
@@ -260,7 +356,7 @@ def rooms_from_env(env: Mapping[str, str] | None = None) -> list[str]:
 
 
 def codecs_from_env(
-    env: Mapping[str, str] | None = None, *, credential: str = ""
+    env: Mapping[str, str] | None = None, *, protocol: int = PROTOCOL_VERSION_V2
 ) -> list[str]:
     """Codec preference. ``CM_CODEC`` pins json/msgpack for debugging."""
 
@@ -270,8 +366,9 @@ def codecs_from_env(
         return ["json"]
     if pinned == "msgpack":
         return ["msgpack", "json"]
-    # v2 defaults to MessagePack with a JSON fallback; v1 stays JSON-only.
-    return ["msgpack", "json"] if credential else ["json"]
+    # Protocol 2 negotiates MessagePack with a JSON fallback under both trust
+    # policies; v1 stays JSON-only.
+    return ["msgpack", "json"] if protocol == PROTOCOL_VERSION_V2 else ["json"]
 
 
 # ---------------------------------------------------------------------------
@@ -394,43 +491,61 @@ def build_hello(
     codecs: Sequence[str] = ("json",),
     ip: str | None = None,
     port: int = 0,
-    credential: str = "",
-    protocol: int | None = None,
+    protocol: int = PROTOCOL_VERSION_V2,
     agent_id: str | None = None,
     rooms: Sequence[str] | None = None,
     session: str | None = None,
+    session_secret: str | None = None,
+    requested_role: str | None = None,
 ) -> dict[str, Any]:
-    """Build a v1 (shared token) or v2 (per-agent credential) hello.
+    """Build a protocol 2 hello (both trust policies) or a legacy v1 hello.
 
-    A credential selects protocol 2 by default; without one the legacy shared
-    token protocol is used.
+    In v2, ``token`` is the shared global token or a role token; the optional
+    ``requested_role`` may only lower the token's role.  Headless sessions send
+    ``agent.session`` (a stable local session id) and/or ``agent.session_secret``
+    (the Hub-issued binding proof).
     """
 
-    if credential:
-        version = PROTOCOL_VERSION_V2 if protocol is None else protocol
-        if version != PROTOCOL_VERSION_V2:
-            raise CrossMessageError("protocol_mismatch", "credentials require protocol 2")
-        agent = identity.hello_agent(
-            ip=ip, port=port, agent_id=agent_id, rooms=rooms, session=session
+    if protocol not in (PROTOCOL_VERSION, PROTOCOL_VERSION_V2):
+        raise CrossMessageError(
+            "protocol_mismatch", f"unsupported protocol version {protocol!r}"
         )
-        return {
-            "t": "hello",
-            "protocol": PROTOCOL_VERSION_V2,
-            "credential": credential,
-            "codecs": list(codecs),
-            "agent": agent,
-        }
-    if protocol not in (None, PROTOCOL_VERSION):
-        raise CrossMessageError("protocol_mismatch", "the shared token requires protocol 1")
     if not isinstance(token, str) or not token:
         raise CrossMessageError("unauthorized", "a hub token is required")
-    return {
+    if requested_role is not None and requested_role not in {"member", "leader"}:
+        raise CrossMessageError(
+            "invalid_frame", "requested_role must be member or leader"
+        )
+
+    if protocol == PROTOCOL_VERSION:
+        # v1 has no roles, id claims, rooms, session binding, or codecs.  It is
+        # accepted only by a shared-trust hub (the Hub enforces this).
+        return {
+            "t": "hello",
+            "protocol": PROTOCOL_VERSION,
+            "token": token,
+            "codecs": ["json"],
+            "agent": identity.hello_agent(ip=ip, port=port),
+        }
+
+    agent = identity.hello_agent(
+        ip=ip,
+        port=port,
+        agent_id=agent_id,
+        rooms=rooms,
+        session=session,
+        session_secret=session_secret,
+    )
+    frame: dict[str, Any] = {
         "t": "hello",
-        "protocol": PROTOCOL_VERSION,
+        "protocol": PROTOCOL_VERSION_V2,
         "token": token,
         "codecs": list(codecs),
-        "agent": identity.hello_agent(ip=ip, port=port),
+        "agent": agent,
     }
+    if requested_role:
+        frame["requested_role"] = requested_role
+    return frame
 
 
 def build_send(

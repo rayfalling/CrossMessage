@@ -2,7 +2,7 @@
 
 This package provides:
 
-* :mod:`crossmessage.protocol` — protocol v1 framing and validation helpers
+* :mod:`crossmessage.protocol` — protocol v1/v2 framing and validation helpers
 * :mod:`crossmessage.client` — async hub client (WebSocket + HTTP file plane)
 * :mod:`crossmessage.spool` — file-based bridge between the MCP server and hooks
 * :mod:`crossmessage.mcp_server` — MCP tools exposed to Claude Code

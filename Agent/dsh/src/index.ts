@@ -61,6 +61,8 @@ export {
   formatBufferedMessages,
   formatEnvelope,
   formatRoomResponse,
+  isChildSessionAgent,
+  isChildSessionHeader,
   isValidComponent,
   isValidRoomName,
   parseAgentAddress,

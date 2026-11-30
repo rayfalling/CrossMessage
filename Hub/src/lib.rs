@@ -12,6 +12,7 @@ pub mod host;
 pub mod http;
 pub mod net;
 pub mod protocol;
+pub mod proxy;
 pub mod registry;
 pub mod rooms;
 pub mod router;
@@ -28,9 +29,10 @@ use dashmap::DashMap;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::auth::CredentialRecord;
+use crate::auth::AuthState;
 use crate::config::Config;
 use crate::host::{HostConnection, LaunchRecord};
+use crate::proxy::ProxyRegistry;
 use crate::registry::Registry;
 use crate::rooms::Rooms;
 use crate::store::{AgentRecord, Store};
@@ -47,10 +49,20 @@ pub struct AppState {
     pub identity_gate: tokio::sync::Mutex<()>,
     /// Global cap on concurrent WebSocket connections.
     pub connections: Arc<tokio::sync::Semaphore>,
-    /// Online remote-host daemons and their launch templates.
+    /// Online remote-host daemons and their launch templates (legacy).
     pub hosts: DashMap<Uuid, HostConnection>,
-    /// Launch records, keyed by launch id.
+    /// Launch records, keyed by launch id (legacy host plane).
     pub launches: DashMap<Uuid, LaunchRecord>,
+    /// Live authentication state; swapped by the loopback reload endpoint.
+    pub auth: Arc<std::sync::RwLock<AuthState>>,
+    /// Machine proxies and per-launch records (v2 revision).
+    pub proxies: Arc<ProxyRegistry>,
+    /// Operator kick blocks, keyed by address and by agent id string.
+    pub kicks: DashMap<String, ()>,
+    /// Connection -> (agent id, authenticating token id) for revoke sweeps.
+    pub auth_conns: DashMap<Uuid, (Uuid, Option<Uuid>)>,
+    /// Loopback operator secret used by `cmctl`.
+    pub admin_secret: String,
     pub shutdown: CancellationToken,
     pub started_at: Instant,
 }
@@ -71,34 +83,8 @@ impl Hub {
                 .with_context(|| format!("opening data dir {}", cfg.data_dir.display()))?,
         );
 
-        // Seed statically configured credentials. Existing verifiers keep their
-        // bound agent id/address (rename is metadata); only role/expiry are
-        // refreshed from the file.
-        for declared in &cfg.static_credentials {
-            let existing = store
-                .credential_by_hash(&declared.hmac_sha256)
-                .await
-                .with_context(|| "loading static credential")?;
-            let record = match existing {
-                Some(mut record) => {
-                    record.role = declared.role;
-                    record.expires_at = declared.expires_at;
-                    record
-                }
-                None => CredentialRecord {
-                    hash: declared.hmac_sha256.clone(),
-                    agent_id: None,
-                    address: Some(declared.address.clone()),
-                    role: declared.role,
-                    created_at: crate::util::now_ms(),
-                    expires_at: declared.expires_at,
-                    revoked: false,
-                },
-            };
-            if let Err(err) = store.upsert_credential(record).await {
-                tracing::warn!(%err, address = %declared.address, "failed to seed static credential");
-            }
-        }
+        // Role tokens and proxy tokens live in the configuration file; the CLI
+        // is their only issuer. Nothing is seeded into the database.
 
         let mut by_address: HashMap<String, Vec<AgentRecord>> = HashMap::new();
         for record in store.all_agent_records().await? {
@@ -115,9 +101,14 @@ impl Hub {
             // one and persist the promotion.
             let chosen = group
                 .iter()
-                .filter(|record| record.canonical)
+                .filter(|record| !record.released && record.canonical)
                 .max_by_key(|record| record.last_seen)
-                .or_else(|| group.iter().max_by_key(|record| record.last_seen));
+                .or_else(|| {
+                    group
+                        .iter()
+                        .filter(|record| !record.released)
+                        .max_by_key(|record| record.last_seen)
+                });
             let Some(chosen) = chosen else {
                 continue;
             };
@@ -133,6 +124,15 @@ impl Hub {
 
         let started_at = Instant::now();
         let max_connections = cfg.max_connections;
+        let admin_secret = load_or_create_admin_secret(&cfg.data_dir)?;
+        let kicks = load_kicks(&cfg.data_dir)?;
+        let auth = Arc::new(std::sync::RwLock::new(AuthState::from_parts(
+            cfg.trust,
+            cfg.token.clone(),
+            cfg.pepper.clone(),
+            cfg.tokens.clone(),
+            cfg.proxies.clone(),
+        )));
         let state = Arc::new(AppState {
             cfg,
             store,
@@ -143,6 +143,11 @@ impl Hub {
             connections: Arc::new(tokio::sync::Semaphore::new(max_connections)),
             hosts: DashMap::new(),
             launches: DashMap::new(),
+            auth,
+            proxies: Arc::new(ProxyRegistry::new()),
+            kicks,
+            auth_conns: DashMap::new(),
+            admin_secret,
             shutdown: CancellationToken::new(),
             started_at,
         });
@@ -170,4 +175,50 @@ impl Drop for Hub {
     fn drop(&mut self) {
         self.state.shutdown.cancel();
     }
+}
+
+/// Load the persistent kick block list. The file is written atomically by the
+/// loopback admin endpoints.
+fn load_kicks(data_dir: &std::path::Path) -> anyhow::Result<DashMap<String, ()>> {
+    let kicks = DashMap::new();
+    let path = data_dir.join("kicks.json");
+    if let Ok(text) = std::fs::read_to_string(&path)
+        && let Ok(keys) = serde_json::from_str::<Vec<String>>(&text)
+    {
+        for key in keys {
+            kicks.insert(key, ());
+        }
+    }
+    Ok(kicks)
+}
+
+/// Load `<data_dir>/admin.secret`, generating it on first start. The file is
+/// the local operator credential used by `cmctl`; it never leaves the host.
+fn load_or_create_admin_secret(data_dir: &std::path::Path) -> anyhow::Result<String> {
+    use std::io::Write as _;
+
+    let path = data_dir.join("admin.secret");
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let secret = text.trim();
+        if !secret.is_empty() {
+            return Ok(secret.to_string());
+        }
+    }
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("creating data dir {}", data_dir.display()))?;
+    let secret = crate::auth::new_token("adm_");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    file.write_all(secret.as_bytes())?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(secret)
 }

@@ -77,12 +77,27 @@ pub struct AgentRecord {
     /// Opaque host session reference used for wake (v2).
     #[serde(default)]
     pub session: Option<String>,
+    /// HMAC of the session id that owns this address (credential mode).
+    #[serde(default)]
+    pub session_hash: Option<String>,
+    /// HMAC of the headless session secret that owns this address.
+    #[serde(default)]
+    pub session_secret_hash: Option<String>,
+    /// Effective role last reported for this agent.
+    #[serde(default)]
+    pub role: crate::auth::Role,
+    /// Role granted by the token before lineage downgrade.
+    #[serde(default)]
+    pub token_role: crate::auth::Role,
     pub last_seen: i64,
     /// Canonical records own the address -> id mapping and are the only ones
     /// accepted by routing. Records written by older builds default to
     /// canonical (they predate the field).
     #[serde(default = "default_true")]
     pub canonical: bool,
+    /// The operator released this address; do not revive it on startup.
+    #[serde(default)]
+    pub released: bool,
 }
 
 fn default_true() -> bool {
@@ -102,9 +117,38 @@ impl AgentRecord {
             port: info.port,
             caps: info.caps.clone(),
             session: info.session.clone(),
+            session_hash: None,
+            session_secret_hash: None,
+            role: crate::auth::Role::Member,
+            token_role: crate::auth::Role::Member,
             last_seen: now_ms(),
             canonical: true,
+            released: false,
         }
+    }
+
+    /// Attach the effective role to a freshly built record.
+    pub fn with_role(mut self, role: crate::auth::Role) -> Self {
+        self.role = role.effective();
+        self
+    }
+
+    /// Attach both the effective and the token role.
+    pub fn with_roles(mut self, role: crate::auth::Role, token_role: crate::auth::Role) -> Self {
+        self.role = role.effective();
+        self.token_role = token_role.effective();
+        self
+    }
+
+    /// Attach a session binding to a freshly built record.
+    pub fn with_binding(
+        mut self,
+        session_hash: Option<String>,
+        session_secret_hash: Option<String>,
+    ) -> Self {
+        self.session_hash = session_hash;
+        self.session_secret_hash = session_secret_hash;
+        self
     }
 }
 

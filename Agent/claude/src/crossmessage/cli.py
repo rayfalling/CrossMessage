@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -28,11 +29,13 @@ from .client import HubClient
 from .protocol import (
     CrossMessageError,
     codecs_from_env,
-    credential_from_env,
     format_envelope,
     hub_from_env,
     identity_from_env,
+    protocol_from_env,
+    requested_role_from_env,
     rooms_from_env,
+    session_id_from_env,
     token_from_env,
     validate_message_id,
     validate_room_name,
@@ -43,16 +46,19 @@ from .spool import Spool, default_spool_dir
 
 def _make_client() -> HubClient:
     token = token_from_env()
-    credential = credential_from_env()
-    if not token and not credential:
-        raise CrossMessageError("config", "CM_CREDENTIAL or CM_TOKEN is not set")
+    if not token:
+        raise CrossMessageError("config", "CM_TOKEN is not set")
     identity = identity_from_env()
+    protocol = protocol_from_env()
     return HubClient(
         hub_from_env(),
         token,
         identity,
-        credential=credential,
-        codecs=codecs_from_env(credential=credential),
+        protocol=protocol,
+        requested_role=requested_role_from_env(),
+        session=session_id_from_env(),
+        session_secret=os.environ.get("CM_SESSION_SECRET") or None,
+        codecs=codecs_from_env(protocol=protocol),
         rooms=rooms_from_env(),
     )
 

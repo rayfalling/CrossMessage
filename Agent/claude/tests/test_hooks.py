@@ -126,3 +126,79 @@ def test_hook_skips_messages_owned_by_an_active_push(monkeypatch, tmp_path) -> N
     assert hooks.main(["user-prompt-submit"]) == 0
     context = json.loads(output.getvalue())["hookSpecificOutput"]["additionalContext"]
     assert "pushed-payload" in context
+
+
+def _run_pretool_use(monkeypatch, payload: dict) -> dict:
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    output = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", output)
+    assert hooks.main([]) == 0
+    raw = output.getvalue().strip()
+    return json.loads(raw) if raw else {}
+
+
+def test_pretool_use_denies_leader_tools_in_a_task_subagent(monkeypatch) -> None:
+    for tool_name in (
+        "mcp__crossmessage__cm_create",
+        "mcp__crossmessage__cm_wake",
+        "cm_create",
+    ):
+        payload = _run_pretool_use(
+            monkeypatch,
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool_name,
+                "agent_id": "agent-123",
+                "agent_type": "general-purpose",
+            },
+        )
+        decision = payload["hookSpecificOutput"]
+        assert decision["hookEventName"] == "PreToolUse"
+        assert decision["permissionDecision"] == "deny"
+        assert "cm_create" in decision["permissionDecisionReason"]
+
+
+def test_pretool_use_denies_for_the_subagent_shell_environment(monkeypatch) -> None:
+    monkeypatch.setenv("CLAUDE_CODE_CHILD_SESSION", "1")
+    payload = _run_pretool_use(
+        monkeypatch,
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__crossmessage__cm_wake",
+        },
+    )
+    assert payload["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+
+def test_pretool_use_allows_the_main_session_and_other_tools(monkeypatch) -> None:
+    # The test process itself may run inside a Task subagent (this repository's
+    # agent workflow); a main session's hook environment does not carry it.
+    monkeypatch.delenv("CLAUDE_CODE_CHILD_SESSION", raising=False)
+    main = _run_pretool_use(
+        monkeypatch,
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__crossmessage__cm_create",
+        },
+    )
+    assert main == {}
+
+    non_leader = _run_pretool_use(
+        monkeypatch,
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__crossmessage__cm_send",
+            "agent_id": "agent-123",
+        },
+    )
+    assert non_leader == {}
+
+    other_server = _run_pretool_use(
+        monkeypatch,
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "mcp__other__cm_create",
+            "agent_id": "agent-123",
+        },
+    )
+    assert other_server == {}

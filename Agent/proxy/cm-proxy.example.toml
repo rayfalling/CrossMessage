@@ -1,0 +1,68 @@
+# CrossMessage machine-level proxy (`cm-proxy`) example.
+#
+# Copy to cm-proxy.toml, adjust machine/name/harness paths, and chmod 600.
+# The proxy token is either a `cmp_...` value issued by
+# `cmctl proxy issue --machine <code>` (credential mode) or empty (shared mode).
+# Never commit the real file.
+
+[proxy]
+hub = "ws://127.0.0.1:8787"
+token = ""                      # cmp_... in credential mode; empty in shared
+machine = "linux-01"
+name = "runner-1"
+# Empty derives a stable OS/machine fingerprint. Set it explicitly to bind the
+# proxy token to a value you control.
+machine_code = ""
+
+# Concurrency and reconnection.
+max_launches = 4                # globally running launches
+max_launch_records = 1024       # remembered launches (running + resumable)
+reconnect_min_ms = 500
+reconnect_max_ms = 30000
+stop_grace_ms = 5000            # SIGTERM -> forced kill delay
+
+# Child stdout/stderr capture. Disabled when omitted. Each launch gets
+# <log_dir>/<launch_id>.log, bounded by max_log_bytes.
+# log_dir = "/var/log/crossmessage/proxy"
+max_log_bytes = 65536
+
+# --- Claude Code -------------------------------------------------------------
+# The proxy writes <cwd>/.crossmessage/<launch_id>/mcp.json and appends
+# `--mcp-config <path> --strict-mcp-config`; the workspace .mcp.json is never
+# touched. mcp_command/mcp_args describe how to start the CrossMessage MCP
+# server (Agent/claude in this repository).
+[[harness]]
+name = "claude-code"
+program = "/usr/local/bin/claude"
+argv = ["-p", "{prompt}"]
+resume_argv = ["--resume", "{session}", "-p", "Continue."]
+config_mode = "claude-mcp-config"   # claude-mcp-config | dsh-env
+default_cwd = "/srv/jobs"
+env_allow = ["PATH", "HOME", "LANG"]
+max_runtime_ms = 3600000
+max_launches = 2
+mcp_command = "uv"
+mcp_args = ["run", "--directory", "/opt/CrossMessage/Agent/claude", "crossmessage-mcp"]
+mcp_server_name = "crossmessage"
+
+[harness.params.prompt]
+required = true
+max_len = 8192
+
+# --- DeepSeek Harness --------------------------------------------------------
+# DSH reads CM_HUB/CM_TOKEN/CM_MACHINE/CM_HARNESS/CM_AGENT/CM_ROOMS/
+# CM_SESSION_SECRET from the environment; no config file is written.
+[[harness]]
+name = "dsh"
+program = "/usr/local/bin/dsh"
+argv = ["headless", "--prompt", "{prompt}"]
+resume_argv = ["headless", "--resume", "{session}"]
+config_mode = "dsh-env"
+default_cwd = "/srv/jobs"
+env_allow = ["PATH", "HOME", "LANG"]
+max_runtime_ms = 3600000
+max_launches = 2
+
+[harness.params.prompt]
+required = true
+max_len = 8192

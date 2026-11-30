@@ -10,9 +10,9 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::auth::{AuthIdentity, AuthorizationOrigin, AuthorizationRecord, Role};
+use crate::auth::{AuthorizationOrigin, AuthorizationRecord};
 use crate::error::HubError;
-use crate::http::{authenticate, error_response, require_admin};
+use crate::http::{authenticate, error_response, require_leader};
 use crate::protocol::{LookupMatch as WireLookupMatch, validate_address};
 use crate::util::now_ms;
 
@@ -31,31 +31,14 @@ pub struct LookupQuery {
     pub until: Option<i64>,
 }
 
-async fn lookup_allowed(state: &AppState, identity: &AuthIdentity) -> bool {
-    if identity.shared || matches!(identity.role, Role::Admin | Role::Host) {
-        return true;
-    }
-    let Some(agent_id) = identity.agent_id else {
-        return false;
-    };
-    match state.store.authorization_for(agent_id).await {
-        Ok(Some(record)) => record.is_active(),
-        _ => false,
-    }
-}
-
 /// `GET /api/lookup?name=...` — same result as the WebSocket lookup frame.
 pub async fn lookup(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<LookupQuery>,
 ) -> Response {
-    let identity = match authenticate(&state, &headers).await {
-        Ok(identity) => identity,
-        Err(err) => return error_response(&err),
-    };
-    if !lookup_allowed(&state, &identity).await {
-        return error_response(&HubError::NotAuthorized);
+    if let Err(err) = authenticate(&state, &headers).await {
+        return error_response(&err);
     }
     let records = match state.store.all_agent_records().await {
         Ok(records) => records,
@@ -74,7 +57,7 @@ pub async fn lookup(
         .filter(|record| query.since.is_none_or(|since| record.last_seen >= since))
         .filter(|record| query.until.is_none_or(|until| record.last_seen <= until))
         .map(|record| {
-            let (wakeable, host) = crate::host::wake_metadata(&state, record.id);
+            let (wakeable, host) = crate::proxy::wake_metadata(&state.proxies, record.id);
             WireLookupMatch {
                 online: state.registry.get(record.id).is_some(),
                 id: record.id,
@@ -82,6 +65,7 @@ pub async fn lookup(
                 machine: record.machine,
                 harness: record.harness,
                 name: record.name,
+                role: record.role.effective(),
                 wakeable,
                 host,
                 last_seen: record.last_seen,
@@ -121,7 +105,7 @@ pub async fn move_agent(
     Path(agent_id): Path<Uuid>,
     Json(request): Json<MoveRequest>,
 ) -> Response {
-    if let Err(err) = require_admin(&state, &headers).await {
+    if let Err(err) = require_leader(&state, &headers).await {
         return error_response(&err);
     }
     if state.registry.get(agent_id).is_some() {
@@ -207,7 +191,7 @@ pub async fn authorize(
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
 ) -> Response {
-    let identity = match require_admin(&state, &headers).await {
+    let identity = match require_leader(&state, &headers).await {
         Ok(identity) => identity,
         Err(err) => return error_response(&err),
     };
@@ -249,7 +233,7 @@ pub async fn revoke_authorization(
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
 ) -> Response {
-    if let Err(err) = require_admin(&state, &headers).await {
+    if let Err(err) = require_leader(&state, &headers).await {
         return error_response(&err);
     }
     match state.store.revoke_authorization(agent_id).await {

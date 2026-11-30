@@ -494,6 +494,7 @@ async fn bad_token_is_rejected() -> anyhow::Result<()> {
         protocol: 1,
         token: "definitely-not-the-token".to_string(),
         credential: String::new(),
+        requested_role: None,
         host: None,
         codecs: vec!["json".to_string()],
         agent: AgentInfo {
@@ -503,6 +504,7 @@ async fn bad_token_is_rejected() -> anyhow::Result<()> {
             id: None,
             rooms: Vec::new(),
             session: None,
+            session_secret: None,
             cwd: None,
             ip: None,
             port: None,
@@ -625,9 +627,9 @@ async fn auth_precedence_and_codec_array_rules() -> anyhow::Result<()> {
         ErrorCode::Unauthorized,
     );
 
-    // A valid token with a wrong protocol reaches protocol_mismatch.
+    // A valid token with an unsupported protocol reaches protocol_mismatch.
     let mut frame = hello();
-    frame["protocol"] = serde_json::json!(2);
+    frame["protocol"] = serde_json::json!(3);
     frame["token"] = serde_json::json!(hub.token);
     expect_error(
         raw_hello_exchange(&hub, frame).await?,

@@ -2,7 +2,7 @@
 
 CrossMessage is a cross-machine messaging bus for AI coding agents. It lets a Claude Code session on a Windows desktop talk to a DeepSeek Harness process on a Linux box — or any other CLI agent that speaks the protocol — without a shared filesystem, a chat app, or a bespoke script for every pair. A small Rust Hub is the central registration and routing node: agents connect to it outbound, report their machine and agent metadata, and then exchange direct messages, join rooms, or transfer files. `cm-proxy` runs on controlled machines to create and wake sessions on request, and `cmctl` is the local operator CLI. You own the network underneath (LAN, VPN, or tunnel). CrossMessage routes messages; it does not build the VPN.
 
-Status: **protocol v1 is stable and two-machine validation is complete.** The **v2 trust-model revision (2026-11-30)** is a design on the `v2` branch. It replaces per-agent credentials and admin-granted authorization with two trust policies, session-bound identity, `cm-proxy`, and `cmctl`; it also removes `Agent/host` and the `host` role. The Hub and adapters still implement the earlier 2026-11-29 v2 draft, so the revision is **not yet implemented or validated**. The normative design is [`protocol/v2.md`](protocol/v2.md); v1 remains [`protocol/v1.md`](protocol/v1.md).
+Status: **protocol v1 is stable and two-machine validation is complete.** The **v2 trust-model revision (2026-11-30)** is implemented on the `v2` branch: two trust policies, session-bound identity, `cm-proxy`, and `cmctl`, replacing per-agent credentials, admin-granted authorization, and `Agent/host`. The Hub, both adapters, `cm-proxy`, and `cmctl` pass their unit/integration suites on one machine; **two-machine validation of the revision is pending**. The normative design is [`protocol/v2.md`](protocol/v2.md); v1 remains [`protocol/v1.md`](protocol/v1.md).
 
 ## Architecture
 
@@ -56,7 +56,9 @@ CrossMessage/
 │   ├── README.md     Shared adapter contract
 │   ├── claude/       Claude Code adapter — Python MCP server + hooks
 │   ├── dsh/          DeepSeek Harness adapter — TypeScript Cordis plugin
-│   └── host/         Deprecated remote-host daemon (replaced by cm-proxy)
+│   ├── proxy/        cm-proxy — machine-level create/wake daemon
+│   └── host/         Deprecated remote-host daemon (rejected by the Hub)
+├── Cli/              cmctl — local operator CLI
 ├── docs/             Architecture and security notes
 ├── examples/         Walkthroughs
 ├── README.md
@@ -89,7 +91,7 @@ curl http://<hub-host>:<port>/health
 
 Both adapters dial the Hub outbound, negotiate MessagePack (with JSON fallback), reconnect with backoff, and expose the same tool surface: `cm_list_agents`, `cm_send`, `cm_inbox`, `cm_ack`, `cm_room`, `cm_send_file`, `cm_fetch_file`, `cm_status`, `cm_whoami`; the v2 revision keeps `cm_rename` and `cm_lookup` and adds leader-only `cm_create` and `cm_wake`. Child sessions cannot call the leader-only tools.
 
-The environment table below is the **v2 revision target**. The current code still uses the earlier draft (`CM_CREDENTIAL` selecting per-agent credentials); it is being updated.
+The environment table below describes the v2 revision.
 
 | Variable | Meaning |
 |----------|---------|
@@ -191,14 +193,14 @@ Details: [`protocol/v1.md`](protocol/v1.md) and [`protocol/v2.md`](protocol/v2.m
 - [x] Two-machine validation (Windows <-> Linux, Claude Code both ends) — 2026-11-29
 - [x] DSH-side validation (DSH desktop on Windows <-> Claude Code on Linux) — 2026-11-29
 
-### v2 — design revised, implementation pending
+### v2 — implemented, validation pending
 
 - [x] Trust-model revision: `shared` / `credential`, member/leader roles, session-bound identity, child-session downgrade
 - [x] `cm-proxy` replaces `Agent/host`; independent proxy channel and machine-bound proxy tokens
 - [x] `cmctl` local operator CLI; config as the single source of truth
 - [x] Rename/lookup, positive `send_result`, MessagePack, room auto-join retained
-- [ ] Implement the revised Hub, adapters, and `cm-proxy`
-- [ ] Fix the Claude adapter's MessagePack keepalive and HTTP file-plane authentication
+- [x] Implement the revised Hub, adapters, and `cm-proxy`
+- [x] Fix the Claude adapter's MessagePack keepalive and HTTP file-plane authentication
 - [ ] Two-machine validation of the revised model
 
 ### Lowest priority

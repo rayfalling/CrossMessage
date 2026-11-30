@@ -1,0 +1,30 @@
+[package]
+name = "cmctl"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Local operator CLI for the CrossMessage hub"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "cmctl"
+path = "src/main.rs"
+
+[lib]
+name = "cmctl"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+hmac = "0.12"
+rand = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+toml_edit = "0.22"
+uuid = { version = "1", features = ["v7"] }

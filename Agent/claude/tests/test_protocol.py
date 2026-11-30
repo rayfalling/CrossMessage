@@ -7,6 +7,7 @@ import json
 import pytest
 
 from crossmessage.protocol import (
+    PROTOCOL_VERSION,
     PROTOCOL_VERSION_V2,
     CrossMessageError,
     Identity,
@@ -18,12 +19,16 @@ from crossmessage.protocol import (
     build_room,
     build_send,
     build_status,
+    codecs_from_env,
     decode_frame,
     derive_agent_name,
     encode_frame,
     format_envelope,
     identity_from_env,
     parse_target,
+    protocol_from_env,
+    requested_role_from_env,
+    session_id_from_env,
     validate_address,
     validate_component,
     validate_room_name,
@@ -167,39 +172,130 @@ class TestRoomValidation:
 class TestFrameBuilders:
     def test_hello(self) -> None:
         identity = Identity("m", "claude-code", "builder", cwd="/work")
-        hello = build_hello("s3cret", identity)
+        hello = build_hello("s3cret", identity, protocol=PROTOCOL_VERSION_V2)
         assert hello["t"] == "hello"
-        assert hello["protocol"] == 1
+        assert hello["protocol"] == PROTOCOL_VERSION_V2
+        assert hello["token"] == "s3cret"
         assert hello["codecs"] == ["json"]
+        assert "credential" not in hello
+        assert "requested_role" not in hello
         assert hello["agent"]["machine"] == "m"
         assert hello["agent"]["harness"] == "claude-code"
         assert hello["agent"]["name"] == "builder"
         assert hello["agent"]["cwd"] == "/work"
         assert hello["agent"]["port"] == 0
         assert hello["agent"]["caps"] == ["file"]
-        assert hello["token"] == "s3cret"
 
-    def test_hello_requires_token(self) -> None:
-        with pytest.raises(CrossMessageError):
-            build_hello("", Identity("m", "h", "n"))
-
-    def test_v2_hello_uses_credential_and_id_claim(self) -> None:
-        identity = Identity("m", "claude-code", "builder", cwd="/work")
+    def test_v1_hello(self) -> None:
+        identity = Identity("m", "claude-code", "builder")
         hello = build_hello(
-            "",
+            "s3cret",
             identity,
-            credential="cm2_secret",
+            protocol=PROTOCOL_VERSION,
             codecs=["msgpack", "json"],
             agent_id="0192f3a4-1111-7abc-8def-0123456789ab",
             rooms=["build"],
             session="session-1",
         )
+        assert hello["protocol"] == PROTOCOL_VERSION
+        assert hello["codecs"] == ["json"]
+        assert hello["token"] == "s3cret"
+        # v1 has no id claim, rooms, or session binding.
+        assert "id" not in hello["agent"]
+        assert "rooms" not in hello["agent"]
+        assert "session" not in hello["agent"]
+
+    def test_v2_hello_uses_token_and_optional_fields(self) -> None:
+        identity = Identity("m", "claude-code", "builder", cwd="/work")
+        hello = build_hello(
+            "cm2_secret",
+            identity,
+            protocol=PROTOCOL_VERSION_V2,
+            codecs=["msgpack", "json"],
+            agent_id="0192f3a4-1111-7abc-8def-0123456789ab",
+            rooms=["build"],
+            session="session-1",
+            session_secret="proof-1",
+            requested_role="member",
+        )
         assert hello["protocol"] == PROTOCOL_VERSION_V2
-        assert hello["credential"] == "cm2_secret"
-        assert "token" not in hello
+        assert hello["token"] == "cm2_secret"
+        assert "credential" not in hello
+        assert hello["requested_role"] == "member"
         assert hello["agent"]["id"] == "0192f3a4-1111-7abc-8def-0123456789ab"
         assert hello["agent"]["rooms"] == ["build"]
         assert hello["agent"]["session"] == "session-1"
+        assert hello["agent"]["session_secret"] == "proof-1"
+        assert hello["agent"]["cwd"] == "/work"
+
+    def test_v2_hello_rejects_bad_requested_role(self) -> None:
+        with pytest.raises(CrossMessageError):
+            build_hello(
+                "cm2_secret",
+                Identity("m", "h", "n"),
+                requested_role="admin",
+            )
+
+    def test_hello_requires_token(self) -> None:
+        with pytest.raises(CrossMessageError):
+            build_hello("", Identity("m", "h", "n"))
+        with pytest.raises(CrossMessageError):
+            build_hello("", Identity("m", "h", "n"), protocol=PROTOCOL_VERSION)
+
+    def test_protocol_from_env(self) -> None:
+        assert protocol_from_env({}) == PROTOCOL_VERSION_V2
+        assert protocol_from_env({"CM_PROTOCOL": "2"}) == PROTOCOL_VERSION_V2
+        assert protocol_from_env({"CM_PROTOCOL": "1"}) == PROTOCOL_VERSION
+        with pytest.raises(CrossMessageError):
+            protocol_from_env({"CM_PROTOCOL": "3"})
+
+    def test_requested_role_from_env(self) -> None:
+        assert requested_role_from_env({}) is None
+        assert (
+            requested_role_from_env({"CM_REQUESTED_ROLE": "member"}) == "member"
+        )
+        assert (
+            requested_role_from_env({"CLAUDE_CODE_SESSION_KIND": "bg"})
+            == "member"
+        )
+        assert (
+            requested_role_from_env(
+                {"CM_REQUESTED_ROLE": "leader", "CLAUDE_CODE_SESSION_KIND": "daemon"}
+            )
+            == "member"
+        )
+        assert (
+            requested_role_from_env(
+                {"CM_REQUESTED_ROLE": "leader", "CLAUDE_CODE_SESSION_KIND": "main"}
+            )
+            == "leader"
+        )
+        with pytest.raises(CrossMessageError):
+            requested_role_from_env({"CM_REQUESTED_ROLE": "admin"})
+
+    def test_session_id_from_env(self) -> None:
+        assert session_id_from_env({}) is None
+        assert session_id_from_env({"CM_SESSION_ID": " s1 "}) == "s1"
+        assert (
+            session_id_from_env({"CLAUDE_CODE_SESSION_ID": "claude-s1"})
+            == "claude-s1"
+        )
+        assert (
+            session_id_from_env(
+                {"CM_SESSION_ID": "cm-s1", "CLAUDE_CODE_SESSION_ID": "claude-s1"}
+            )
+            == "cm-s1"
+        )
+
+    def test_codecs_follow_protocol(self) -> None:
+        assert codecs_from_env({}, protocol=PROTOCOL_VERSION_V2) == [
+            "msgpack",
+            "json",
+        ]
+        assert codecs_from_env({}, protocol=PROTOCOL_VERSION) == ["json"]
+        assert codecs_from_env(
+            {"CM_CODEC": "json"}, protocol=PROTOCOL_VERSION_V2
+        ) == ["json"]
 
     def test_v2_frames(self) -> None:
         rename = build_rename("builder-2", request_id="r-1")

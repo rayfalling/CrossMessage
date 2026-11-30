@@ -20,6 +20,7 @@ import {
   formatBufferedMessages,
   formatEnvelope,
   formatRoomResponse,
+  isChildSessionAgent,
   isValidRoomName,
   parseTarget,
   roomNameError,
@@ -150,6 +151,27 @@ function requireConnected(state: AgentState): AgentState {
     );
   }
   return state;
+}
+
+/**
+ * Protocol v2 §6.6: only a leader may create or wake sessions. A teammate or
+ * subagent session is a member even when its profile token is a leader token.
+ */
+function requireLeader(
+  state: AgentState,
+  exec: DshToolExec | undefined,
+  action: string,
+): void {
+  if (state.child || isChildSessionAgent(exec?.agent)) {
+    throw new Error(
+      `not_leader: child sessions are members and cannot ${action}`,
+    );
+  }
+  if (state.requestedRole === "member" || state.role !== "leader") {
+    throw new Error(
+      `not_leader: role ${state.role} cannot ${action}; only a leader may do that`,
+    );
+  }
 }
 
 function delay(ms: number): Promise<void> {
@@ -485,15 +507,12 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
         const state = requireConnected(stateFor(runtime, exec));
         const targetInput = requiredArg(args, "to");
         const message = requiredArg(args, "message");
-        const parsed = parseTarget(targetInput);
-        if (!parsed.ok) throw new Error(parsed.error);
-        let target: Target = parsed.target;
-        if (targetInput.startsWith("name:")) {
-          const matches = (
-            await state.client.lookup(targetInput.slice("name:".length))
-          ).matches;
+        let target: Target;
+        if (/^name:/i.test(targetInput)) {
+          const shortName = targetInput.slice("name:".length).trim();
+          const matches = (await state.client.lookup(shortName)).matches;
           if (matches.length === 0) {
-            throw new Error(`no registered agent named ${targetInput.slice(5)}`);
+            throw new Error(`no registered agent named ${shortName}`);
           }
           if (matches.length > 1) {
             const candidates = matches
@@ -504,6 +523,10 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
             );
           }
           target = { kind: "agent", id: matches[0]!.id };
+        } else {
+          const parsed = parseTarget(targetInput);
+          if (!parsed.ok) throw new Error(parsed.error);
+          target = parsed.target;
         }
         const ackRequired = boolArg(args, "ack", true);
         const previousError = state.lastError;
@@ -619,6 +642,77 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           until: untilText ? Number(untilText) : undefined,
         });
         return JSON.stringify(result, null, 2);
+      },
+    ),
+  );
+
+  specs.push(
+    defineTool(
+      "cm_create",
+      "Create a session on a machine through its cm-proxy (leader only). Selects " +
+        "the machine and harness, starts the session in cwd with prompt as its " +
+        "first task, and optionally joins rooms. A member connection or a " +
+        "teammate/subagent session gets a not_leader error.",
+      {
+        machine: { type: "string", description: "Target machine code." },
+        harness: { type: "string", description: 'Target harness, e.g. "dsh" or "claude-code".' },
+        cwd: {
+          type: "string",
+          description: "Working directory for the new session on the target machine.",
+        },
+        prompt: { type: "string", description: "First task/prompt for the new session." },
+        rooms: {
+          type: "string",
+          description: 'Optional comma-separated room names to join (e.g. "build,ops").',
+        },
+      },
+      ["machine", "harness", "cwd", "prompt"],
+      async (args, exec) => {
+        const state = requireConnected(stateFor(runtime, exec));
+        requireLeader(state, exec, "create a session");
+        const roomsText = optionalText(args, "rooms");
+        const rooms = roomsText
+          ? roomsText
+              .split(",")
+              .map((room) => room.trim())
+              .filter((room) => room.length > 0)
+          : undefined;
+        const result = await state.client.create({
+          machine: requiredArg(args, "machine"),
+          harness: requiredArg(args, "harness"),
+          cwd: requiredArg(args, "cwd"),
+          prompt: requiredArg(args, "prompt"),
+          rooms,
+        });
+        return (
+          `Requested session creation on ${requiredArg(args, "machine")} ` +
+          `(harness ${requiredArg(args, "harness")}). ${JSON.stringify(result)}`
+        );
+      },
+    ),
+  );
+
+  specs.push(
+    defineTool(
+      "cm_wake",
+      "Wake an offline, wakeable agent through its machine's cm-proxy (leader " +
+        "only). Accepts a full machine/harness/name address, a short name, or " +
+        "id:<uuid>. A member connection or a teammate/subagent session gets a " +
+        "not_leader error.",
+      {
+        address_or_id: {
+          type: "string",
+          description:
+            "machine/harness/name, a short name resolved through lookup, or id:<uuid>.",
+        },
+      },
+      ["address_or_id"],
+      async (args, exec) => {
+        const state = requireConnected(stateFor(runtime, exec));
+        requireLeader(state, exec, "wake an agent");
+        const target = requiredArg(args, "address_or_id");
+        const result = await state.client.wake(target);
+        return `Requested wake for ${target}. ${JSON.stringify(result)}`;
       },
     ),
   );
@@ -803,13 +897,33 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
         const state = requireConnected(stateFor(runtime, exec));
         const inputPath = requiredArg(args, "path");
         const localPath = resolveLocalPath(state, inputPath);
-        const parsed = parseTarget(requiredArg(args, "to"));
-        if (!parsed.ok) throw new Error(parsed.error);
+        const targetInput = requiredArg(args, "to");
+        let target: Target;
+        if (/^name:/i.test(targetInput)) {
+          const shortName = targetInput.slice("name:".length).trim();
+          const matches = (await state.client.lookup(shortName)).matches;
+          if (matches.length === 0) {
+            throw new Error(`no registered agent named ${shortName}`);
+          }
+          if (matches.length > 1) {
+            const candidates = matches
+              .map((match) => `${match.id} (${match.address})`)
+              .join(", ");
+            throw new Error(
+              `ambiguous_name: name matches ${matches.length} agents: ${candidates}`,
+            );
+          }
+          target = { kind: "agent", id: matches[0]!.id };
+        } else {
+          const parsed = parseTarget(targetInput);
+          if (!parsed.ok) throw new Error(parsed.error);
+          target = parsed.target;
+        }
         const previousError = state.lastError;
 
         const meta = await state.client.uploadFile(localPath);
-        state.client.send({
-          to: parsed.target,
+        const sendResult = await state.client.send({
+          to: target,
           kind: "file",
           body: {
             file_id: meta.file_id,
@@ -820,17 +934,27 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           ack_required: true,
         });
 
-        const confirmation = await confirmDelivery(
-          runtime,
-          state,
-          parsed.target,
-          previousError,
-        );
+        let confirmation: { error: string | null; note: string };
+        if (sendResult) {
+          confirmation = {
+            error: null,
+            note: sendResult.envelope_id
+              ? ` Hub accepted the send (envelope ${sendResult.envelope_id}, seq ${sendResult.seq ?? 0}).`
+              : " Hub accepted the send.",
+          };
+        } else {
+          confirmation = await confirmDelivery(
+            runtime,
+            state,
+            target,
+            previousError,
+          );
+        }
         if (confirmation.error) throw new Error(confirmation.error);
 
         return (
           `Uploaded ${localPath} (${meta.size} bytes, sha256 ${meta.file_id}) and sent it ` +
-          `as "${meta.name}" to ${targetDescription(parsed.target)}. ` +
+          `as "${meta.name}" to ${targetDescription(target)}. ` +
           "Recipients can fetch it with cm_fetch_file using the file_id." +
           confirmation.note
         );
@@ -932,6 +1056,10 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           `agent_id: ${state.client.agentId ?? "(not assigned yet)"}`,
           `hub: ${state.client.hubUrl}`,
           `connected: ${state.client.ready}`,
+          `role: ${state.role}`,
+          `requested_role: ${state.requestedRole ?? "(none)"}`,
+          `child_session: ${state.child}`,
+          `session_secret: ${state.sessionSecret ? "(set)" : "(none)"}`,
           `status: ${state.status}`,
           `session_id: ${state.sessionId}`,
           `cwd: ${state.cwd}`,
@@ -946,7 +1074,7 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
   return specs;
 }
 
-/** Register all nine CrossMessage tools with the DSH tool registry. */
+/** Register all thirteen CrossMessage tools with the DSH tool registry. */
 export function registerTools(
   toolCtx: DshToolContext,
   runtime: ToolRuntimeContext,

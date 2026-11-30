@@ -130,6 +130,9 @@ describe("CrossMessage hub integration", { skip, timeout: 60_000 }, () => {
       harness: "dsh",
       name,
       cwd: process.cwd(),
+      // The Hub implements the v2 trust-model revision; protocol 2 with the
+      // shared token exercises the real role/session and msgpack paths.
+      protocol: 2,
       pingIntervalMs: 1_000,
       connectTimeoutMs: 10_000,
       requestTimeoutMs: 5_000,

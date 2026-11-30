@@ -2,7 +2,7 @@
 
 CrossMessage 是一条面向 AI 编码代理的跨机器消息总线。它让 Windows 桌面上的 Claude Code 会话与 Linux 机器上的 DeepSeek Harness 进程——或任何实现了该协议的其他 CLI 代理——互通，无需共享文件系统、聊天软件，也不必为每一对组合单独写脚本。一个轻量的 Rust Hub 充当中心注册与路由节点：各代理主动向外连接 Hub，上报所在机器与代理元数据，随后收发点对点消息、加入房间或互传文件。受控机器上运行 `cm-proxy`，按请求创建和唤醒会话；`cmctl` 是本地运维 CLI。底层网络（LAN、VPN 或 tunnel）由你负责；CrossMessage 只负责路由消息，不负责搭建 VPN。
 
-状态：**protocol v1 已稳定，双机验证已完成**。**v2 信任模型修订（2026-11-30）**是 `v2` 分支上的设计：用两种信任策略、会话绑定身份、`cm-proxy` 与 `cmctl` 取代 per-agent 凭证和 admin 二次授权，并废除 `Agent/host` 与 host 角色。Hub 与适配器目前仍实现 2026-11-29 的旧 v2 草案，**修订尚未实现、也未验证**。规范以 [`protocol/v2.md`](protocol/v2.md) 为准；v1 仍见 [`protocol/v1.md`](protocol/v1.md)。
+状态：**protocol v1 已稳定，双机验证已完成**。**v2 信任模型修订（2026-11-30）**已在 `v2` 分支实现：两种信任策略、会话绑定身份、`cm-proxy` 与 `cmctl`，取代 per-agent 凭证、admin 二次授权与 `Agent/host`。Hub、两个 adapter、`cm-proxy` 与 `cmctl` 的单机单元/集成测试均通过；**修订版的双机验证尚未进行**。规范以 [`protocol/v2.md`](protocol/v2.md) 为准；v1 仍见 [`protocol/v1.md`](protocol/v1.md)。
 
 ## 架构
 
@@ -56,7 +56,9 @@ CrossMessage/
 │   ├── README.md     各 adapter 共享契约
 │   ├── claude/       Claude Code adapter —— Python MCP server + hooks
 │   ├── dsh/          DeepSeek Harness adapter —— TypeScript Cordis plugin
-│   └── host/         已废弃的远端 host daemon（由 cm-proxy 取代）
+│   ├── proxy/        cm-proxy —— 机器级 create/wake 守护进程
+│   └── host/         已废弃的远端 host daemon（Hub 已拒绝）
+├── Cli/              cmctl —— 本地运维 CLI
 ├── docs/             架构与安全说明
 ├── examples/         示例演练
 ├── README.md
@@ -89,7 +91,7 @@ curl http://<hub-host>:<port>/health
 
 两个 adapter 都主动外连 Hub、协商 MessagePack（JSON 回退）、断线退避重连，并暴露同一套工具：`cm_list_agents`、`cm_send`、`cm_inbox`、`cm_ack`、`cm_room`、`cm_send_file`、`cm_fetch_file`、`cm_status`、`cm_whoami`；v2 修订保留 `cm_rename`、`cm_lookup`，新增仅 leader 可用的 `cm_create`、`cm_wake`。子会话不得调用 leader-only 工具。
 
-下表是 **v2 修订的目标环境**；当前代码仍使用旧草案（`CM_CREDENTIAL` 表示 per-agent 凭证），正在更新。
+下表描述 v2 修订版的环境变量。
 
 | 变量 | 含义 |
 |------|------|
@@ -191,14 +193,14 @@ create 与 wake 是 leader 操作。create 请求指定机器、harness、工作
 - [x] 双机验证（Windows <-> Linux，两端 Claude Code）—— 2026-11-29
 - [x] DSH 侧验证（Windows DSH Desktop <-> Linux Claude Code）—— 2026-11-29
 
-### v2 —— 设计已修订，实现待完成
+### v2 —— 已实现，验证待完成
 
 - [x] 信任模型修订：`shared` / `credential`、member/leader、会话绑定身份、子会话降级
 - [x] `cm-proxy` 取代 `Agent/host`；独立 proxy 通道与机器码绑定 token
 - [x] `cmctl` 本地运维 CLI；配置为唯一来源
 - [x] 保留 rename/lookup、正向 `send_result`、MessagePack、房间自动加入
-- [ ] 实现修订后的 Hub、adapter 与 `cm-proxy`
-- [ ] 修复 Claude adapter 的 MessagePack 心跳与 HTTP 文件面鉴权
+- [x] 实现修订后的 Hub、adapter 与 `cm-proxy`
+- [x] 修复 Claude adapter 的 MessagePack 心跳与 HTTP 文件面鉴权
 - [ ] 修订模型的双机验证
 
 ### 最低优先级

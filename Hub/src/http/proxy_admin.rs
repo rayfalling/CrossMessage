@@ -1,0 +1,283 @@
+//! Leader control plane for `cm-proxy`: create, stop, and wake sessions.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::AppState;
+use crate::auth::{Role, credential_hash, new_credential, new_token};
+use crate::error::HubError;
+use crate::http::{error_response, require_leader};
+use crate::proxy::{HubProxyFrame, LaunchRecord, Lifecycle};
+
+#[derive(Debug, Deserialize)]
+pub struct CreateRequest {
+    pub machine: String,
+    pub harness: String,
+    pub cwd: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub params: HashMap<String, String>,
+    #[serde(default)]
+    pub rooms: Vec<String>,
+    #[serde(default)]
+    pub room: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+pub async fn create(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(request): Json<CreateRequest>,
+) -> Response {
+    if let Err(err) = require_leader(&state, &headers).await {
+        return error_response(&err);
+    }
+    if request.machine.trim().is_empty()
+        || request.harness.trim().is_empty()
+        || request.cwd.trim().is_empty()
+        || request.prompt.trim().is_empty()
+    {
+        return error_response(&HubError::InvalidFrame(
+            "machine, harness, cwd, and prompt are required".to_string(),
+        ));
+    }
+    let Some(proxy) = state.proxies.find_by_machine(&request.machine) else {
+        return error_response(&HubError::ProxyOffline);
+    };
+    if !proxy.supports(&request.harness) {
+        return error_response(&HubError::HarnessUnsupported);
+    }
+
+    // Automatic create only accepts a workspace whose existing sessions have
+    // the same token role (the child token is member). Manual mixed-role
+    // sessions are the operator's deliberate choice and are not checked here.
+    match state.store.all_agent_records().await {
+        Ok(records) => {
+            for record in records {
+                if record.cwd.as_deref() == Some(request.cwd.as_str())
+                    && record.token_role.effective() != Role::Member
+                {
+                    return error_response(&HubError::WorkspaceConflict);
+                }
+            }
+        }
+        Err(err) => {
+            tracing::error!(%err, "failed to check workspace roles");
+            return error_response(&HubError::Internal("workspace check failed".to_string()));
+        }
+    }
+
+    let pepper = match state.auth.read() {
+        Ok(auth) => auth.pepper.clone(),
+        Err(_) => {
+            return error_response(&HubError::Internal("auth state poisoned".to_string()));
+        }
+    };
+    let launch_id = Uuid::now_v7();
+    let child_token = new_credential();
+    let token_hash = credential_hash(&pepper, &child_token);
+    let session_secret = new_token("cms_");
+    let name = request
+        .name
+        .clone()
+        .unwrap_or_else(|| format!("{}-{}", request.harness, &launch_id.to_string()[..8]));
+    let rooms = if let Some(room) = request.room.clone() {
+        vec![room]
+    } else {
+        request.rooms.clone()
+    };
+    let address = format!("{}/{}/{}", request.machine, request.harness, name);
+    if let Err(message) = crate::protocol::validate_address(&address) {
+        return error_response(&HubError::InvalidFrame(message));
+    }
+    for room in &rooms {
+        if let Err(message) = crate::protocol::validate_room_name(room) {
+            return error_response(&HubError::InvalidFrame(message));
+        }
+    }
+    if state.identities.contains_key(&address) {
+        return error_response(&HubError::NameTaken(address));
+    }
+    let request_id = Uuid::now_v7();
+    let launch = LaunchRecord {
+        launch_id,
+        proxy_id: proxy.proxy_id,
+        agent_id: None,
+        machine: request.machine.clone(),
+        harness: request.harness.clone(),
+        name: name.clone(),
+        cwd: request.cwd.clone(),
+        room: rooms.first().cloned(),
+        rooms: rooms.clone(),
+        token_hash,
+        session_secret: session_secret.clone(),
+        session: None,
+        created_at: crate::util::now_ms(),
+        state: Lifecycle::Accepted,
+    };
+    state.proxies.insert_launch(launch);
+
+    let frame = HubProxyFrame::ProxyCmd {
+        request_id,
+        command: "create".to_string(),
+        launch_id,
+        harness: Some(request.harness.clone()),
+        template: None,
+        cwd: Some(request.cwd.clone()),
+        prompt: Some(request.prompt.clone()),
+        params: request.params.clone(),
+        rooms: rooms.clone(),
+        room: request.room.clone(),
+        token: Some(child_token),
+        session_secret: Some(session_secret),
+        session: None,
+        agent: Some(serde_json::json!({
+            "machine": request.machine,
+            "harness": request.harness,
+            "name": name,
+            "rooms": rooms,
+        })),
+    };
+    if !state.proxies.send(proxy.proxy_id, &frame) {
+        state.proxies.remove_launch(launch_id);
+        return error_response(&HubError::ProxyOffline);
+    }
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({
+            "launch_id": launch_id,
+            "request_id": request_id,
+            "proxy_id": proxy.proxy_id,
+            "state": "accepted",
+            "server_time": crate::util::now_ms(),
+        })),
+    )
+        .into_response()
+}
+
+pub async fn stop(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(launch_id): Path<Uuid>,
+) -> Response {
+    if let Err(err) = require_leader(&state, &headers).await {
+        return error_response(&err);
+    }
+    let Some(launch) = state.proxies.get_launch(launch_id) else {
+        return error_response(&HubError::UnknownAgent(launch_id.to_string()));
+    };
+    let frame = HubProxyFrame::ProxyCmd {
+        request_id: Uuid::now_v7(),
+        command: "stop".to_string(),
+        launch_id,
+        harness: None,
+        template: None,
+        cwd: None,
+        prompt: None,
+        params: HashMap::new(),
+        rooms: Vec::new(),
+        room: None,
+        token: None,
+        session_secret: None,
+        session: None,
+        agent: None,
+    };
+    if !state.proxies.send(launch.proxy_id, &frame) {
+        return error_response(&HubError::ProxyOffline);
+    }
+    Json(serde_json::json!({"stopping": true, "launch_id": launch_id})).into_response()
+}
+
+pub async fn wake(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Response {
+    if let Err(err) = require_leader(&state, &headers).await {
+        return error_response(&err);
+    }
+    if state.registry.get(agent_id).is_some() {
+        return error_response(&HubError::AlreadyOnline);
+    }
+    let Some(launch) = state.proxies.launch_for_agent(agent_id) else {
+        return error_response(&HubError::NotWakeable);
+    };
+    let agent = match state.store.get_agent(agent_id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return error_response(&HubError::NotWakeable),
+        Err(err) => {
+            tracing::error!(%err, "failed to load wake target");
+            return error_response(&HubError::Internal("wake failed".to_string()));
+        }
+    };
+    let session = launch.session.clone().or(agent.session.clone());
+    if session.is_none() {
+        return error_response(&HubError::NotWakeable);
+    }
+    if launch.state == Lifecycle::Failed {
+        return error_response(&HubError::NotWakeable);
+    }
+    if matches!(launch.state, Lifecycle::Starting | Lifecycle::Running) {
+        return error_response(&HubError::AlreadyOnline);
+    }
+    let pepper = match state.auth.read() {
+        Ok(auth) => auth.pepper.clone(),
+        Err(_) => {
+            return error_response(&HubError::Internal("auth state poisoned".to_string()));
+        }
+    };
+    // Reissue the child token on every wake. The proxy overrides CM_TOKEN for
+    // the resumed process, so a proxy restart does not need the old raw token.
+    let child_token = new_credential();
+    let new_hash = credential_hash(&pepper, &child_token);
+    let old_hash = launch.token_hash.clone();
+    if !state
+        .proxies
+        .update_launch_token(launch.launch_id, new_hash)
+    {
+        return error_response(&HubError::NotWakeable);
+    }
+    let frame = HubProxyFrame::ProxyCmd {
+        request_id: Uuid::now_v7(),
+        command: "wake".to_string(),
+        launch_id: launch.launch_id,
+        harness: Some(agent.harness.clone()),
+        template: None,
+        cwd: Some(launch.cwd.clone()),
+        prompt: None,
+        params: HashMap::new(),
+        rooms: launch.rooms.clone(),
+        room: launch.room.clone(),
+        token: Some(child_token),
+        session_secret: Some(launch.session_secret.clone()),
+        session,
+        agent: Some(serde_json::json!({
+            "machine": agent.machine,
+            "harness": agent.harness,
+            "name": agent.name,
+            "id": agent_id,
+            "rooms": launch.rooms,
+        })),
+    };
+    if !state.proxies.send(launch.proxy_id, &frame) {
+        state
+            .proxies
+            .update_launch_token(launch.launch_id, old_hash);
+        return error_response(&HubError::ProxyOffline);
+    }
+    Json(serde_json::json!({
+        "wake_requested": true,
+        "agent_id": agent_id,
+        "launch_id": launch.launch_id,
+    }))
+    .into_response()
+}

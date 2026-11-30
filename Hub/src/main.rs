@@ -1,9 +1,8 @@
 use std::path::PathBuf;
 
 use anyhow::Context;
-use clap::{Parser, Subcommand};
+use clap::Parser;
 use crossmessage_hub::Hub;
-use crossmessage_hub::auth::{Role, credential_hash, new_credential};
 use crossmessage_hub::config::{Config, Overrides};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -29,24 +28,6 @@ struct Cli {
     /// Maximum uploaded file size in bytes.
     #[arg(long, value_name = "BYTES")]
     max_file_bytes: Option<u64>,
-    #[command(subcommand)]
-    command: Option<Command>,
-}
-
-#[derive(Debug, Subcommand)]
-enum Command {
-    /// Generate a per-agent credential and its config verifier.
-    Credential {
-        /// Full address machine/harness/name.
-        #[arg(long, value_name = "ADDRESS")]
-        address: String,
-        /// Credential role: agent, host, or admin.
-        #[arg(long, default_value = "agent")]
-        role: String,
-        /// Allow replacing an address that already has a static credential.
-        #[arg(long)]
-        overwrite: bool,
-    },
 }
 
 #[tokio::main]
@@ -68,51 +49,6 @@ async fn main() -> anyhow::Result<()> {
     };
     let cfg = Config::load(cli.config.as_deref(), overrides)?;
 
-    if let Some(Command::Credential {
-        address,
-        role,
-        overwrite,
-    }) = cli.command
-    {
-        let role = match role.as_str() {
-            "agent" => Role::Agent,
-            "host" => Role::Host,
-            "admin" => Role::Admin,
-            other => anyhow::bail!("unknown credential role {other:?}; use agent, host, or admin"),
-        };
-        crossmessage_hub::protocol::validate_address(&address)
-            .map_err(|message| anyhow::anyhow!("invalid address: {message}"))?;
-        if cfg.pepper.is_empty() {
-            anyhow::bail!("auth.pepper is required to generate a credential");
-        }
-        if !overwrite
-            && cfg
-                .static_credentials
-                .iter()
-                .any(|credential| credential.address == address)
-        {
-            anyhow::bail!(
-                "{address} already has a static credential; pass --overwrite to replace it"
-            );
-        }
-        let credential = new_credential();
-        let hash = credential_hash(&cfg.pepper, &credential);
-        println!("credential (shown once): {credential}");
-        println!();
-        println!("[[auth.credentials]]");
-        println!("address = {address:?}");
-        println!(
-            "role = {:?}",
-            match role {
-                Role::Agent => "agent",
-                Role::Host => "host",
-                Role::Admin => "admin",
-            }
-        );
-        println!("hmac_sha256 = {hash:?}");
-        return Ok(());
-    }
-
     if cfg.is_placeholder_token() {
         tracing::warn!(
             "the configured token looks like the example placeholder; replace it before exposing the hub"
@@ -130,10 +66,14 @@ async fn main() -> anyhow::Result<()> {
     );
 
     let hub = Hub::open(cfg).await?;
-    axum::serve(listener, hub.app())
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .context("serving hub")?;
+    axum::serve(
+        listener,
+        hub.app()
+            .into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
+    .context("serving hub")?;
     Ok(())
 }
 

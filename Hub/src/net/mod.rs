@@ -2,5 +2,6 @@
 
 pub mod connection;
 pub mod heartbeat;
+pub mod proxy_ws;
 pub mod retention;
 pub mod ws;

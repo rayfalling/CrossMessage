@@ -19,6 +19,8 @@ import type { AgentState } from "../src/plugin.js";
 import type {
   AgentStatus,
   AgentSummary,
+  CreateInput,
+  CreateResult,
   DshAgent,
   DshMessage,
   DshNext,
@@ -37,6 +39,7 @@ import type {
   RoomFrame,
   SendInput,
   SendResultFrame,
+  WakeResult,
   WelcomeFrame,
 } from "../src/types.js";
 
@@ -50,23 +53,26 @@ class FakeClient implements HubClientLike {
   readonly hubUrl = "ws://fake-hub/ws";
   readonly address: string;
   lastAgents: AgentSummary[] = [];
+  role: string | null = "leader";
   readonly acks: Array<{ ids: string[]; rooms: RoomCursor[] }> = [];
   readonly statuses: AgentStatus[] = [];
   readonly sent: SendInput[] = [];
   readonly uploadPaths: string[] = [];
   readonly downloadPaths: string[] = [];
+  readonly created: CreateInput[] = [];
+  readonly woken: string[] = [];
   closed = false;
   reconnectCalls = 0;
   sendErrorCode: string | null = null;
   sendErrorMessage: string | null = null;
+  sendResult: SendResultFrame | null = null;
 
-  private readonly options: HubClientOptions;
+  readonly options: HubClientOptions;
 
   constructor(options: HubClientOptions) {
     this.options = options;
     this.address = `${options.machine}/${options.harness}/${options.name}`;
   }
-
   connect(): Promise<unknown> {
     this.ready = true;
     this.options.onConnectionChange?.(true);
@@ -115,7 +121,7 @@ class FakeClient implements HubClientLike {
         ),
       );
     }
-    return null;
+    return this.sendResult;
   }
 
   async rename(name: string): Promise<RenameResultFrame> {
@@ -185,6 +191,21 @@ class FakeClient implements HubClientLike {
     return Promise.resolve({ path: outPath, size: 3, sha256: fileId });
   }
 
+  create(input: CreateInput): Promise<CreateResult> {
+    this.created.push(input);
+    return Promise.resolve({
+      launch_id: "0192f3a4-7777-7abc-8def-0123456789ab",
+      state: "accepted",
+    });
+  }
+
+  wake(addressOrId: string): Promise<WakeResult> {
+    this.woken.push(addressOrId);
+    return Promise.resolve({
+      launch_id: "0192f3a4-7777-7abc-8def-0123456789ab",
+    });
+  }
+
   /** Test hook: simulate a `msg` frame from the hub. */
   push(message: Envelope): void {
     this.options.onMessage?.(message);
@@ -251,7 +272,9 @@ function setup(
   options: {
     headless?: boolean;
     agentApi?: (sessionId: string, message: DshMessage) => boolean;
-    config?: Partial<typeof TEST_CONFIG>;
+    config?: Partial<typeof TEST_CONFIG> & {
+      requestedRole?: "member" | "leader";
+    };
   } = {},
 ): {
   hooks: Map<string, RegisteredHook[]>;
@@ -384,7 +407,7 @@ function stateFor(
 // Registration
 // ---------------------------------------------------------------------------
 
-test("apply registers the four DSH hooks and eleven tools", () => {
+test("apply registers the four DSH hooks and thirteen tools", () => {
   const { hooks, tools, getInjectedNames } = setup();
 
   assert.deepEqual([...hooks.keys()].sort(), [
@@ -399,11 +422,12 @@ test("apply registers the four DSH hooks and eleven tools", () => {
   assert.equal(hookOf(hooks, "agent/pre-step").options?.prepend, true);
 
   assert.deepEqual(getInjectedNames(), ["tools"]);
-  assert.equal(tools.length, 11);
+  assert.equal(tools.length, 13);
   assert.deepEqual(
     tools.map((spec) => spec.name).sort(),
     [
       "cm_ack",
+      "cm_create",
       "cm_fetch_file",
       "cm_inbox",
       "cm_list_agents",
@@ -413,6 +437,7 @@ test("apply registers the four DSH hooks and eleven tools", () => {
       "cm_send",
       "cm_send_file",
       "cm_status",
+      "cm_wake",
       "cm_whoami",
     ],
   );
@@ -505,6 +530,114 @@ test("push can be disabled in the profile config", () => {
     }),
   );
   assert.equal(wakes.length, 0);
+});
+
+test("a teammate/subagent session is a member and cannot create or wake", async () => {
+  const { hooks, tools, getClient } = setup();
+  const childAgents: DshAgent[] = [
+    {
+      session: {
+        header: {
+          id: "child-parent",
+          cwd: process.cwd(),
+          parentSession: "parent-session",
+        },
+      },
+    },
+    {
+      session: {
+        header: { id: "child-origin", cwd: process.cwd(), origin: "subagent" },
+      },
+    },
+    {
+      session: {
+        header: {
+          id: "child-depth",
+          cwd: process.cwd(),
+          delegationDepth: 1,
+        },
+      },
+    },
+  ];
+  const sessionStart = hookOf(hooks, "agent/session-start").handler as SessionStartHook;
+
+  for (const childAgent of childAgents) {
+    sessionStart({ agent: childAgent });
+    const client = getClient();
+    assert.equal(client.options.requestedRole, "member");
+
+    const whoami = await toolNamed(tools, "cm_whoami").execute(
+      {},
+      { agent: childAgent },
+    );
+    assert.match(whoami, /^role: member$/m);
+    assert.match(whoami, /^child_session: true$/m);
+
+    const created = await toolNamed(tools, "cm_create").execute(
+      { machine: "m", harness: "dsh", cwd: "/work", prompt: "hi" },
+      { agent: childAgent },
+    );
+    assert.match(created, /not_leader/);
+    assert.equal(client.created.length, 0);
+
+    const woken = await toolNamed(tools, "cm_wake").execute(
+      { address_or_id: "id:0192f3a4-1111-7abc-8def-0123456789ab" },
+      { agent: childAgent },
+    );
+    assert.match(woken, /not_leader/);
+    assert.equal(client.woken.length, 0);
+  }
+});
+
+test("a leader session can create and wake sessions", async () => {
+  const { hooks, tools, getClient } = setup();
+  (hookOf(hooks, "agent/session-start").handler as SessionStartHook)(hookContext);
+  const client = getClient();
+
+  const created = await toolNamed(tools, "cm_create").execute(
+    {
+      machine: "linux-01",
+      harness: "claude-code",
+      cwd: "/srv/jobs/42",
+      prompt: "review the patch",
+      rooms: "build, ops",
+    },
+    { agent },
+  );
+  assert.match(created, /launch_id/);
+  assert.deepEqual(client.created.at(-1), {
+    machine: "linux-01",
+    harness: "claude-code",
+    cwd: "/srv/jobs/42",
+    prompt: "review the patch",
+    rooms: ["build", "ops"],
+  });
+
+  const woken = await toolNamed(tools, "cm_wake").execute(
+    { address_or_id: "linux-01/claude-code/job-42" },
+    { agent },
+  );
+  assert.match(woken, /Requested wake/);
+  assert.deepEqual(client.woken.at(-1), "linux-01/claude-code/job-42");
+});
+
+test("a background session configured as member cannot create or wake", async () => {
+  const { hooks, tools, getClient } = setup(() => {}, {
+    config: { requestedRole: "member" },
+  });
+  (hookOf(hooks, "agent/session-start").handler as SessionStartHook)(hookContext);
+  const client = getClient();
+  assert.equal(client.options.requestedRole, "member");
+
+  const whoami = await toolNamed(tools, "cm_whoami").execute({}, { agent });
+  assert.match(whoami, /^role: member$/m);
+
+  const created = await toolNamed(tools, "cm_create").execute(
+    { machine: "m", harness: "dsh", cwd: "/work", prompt: "hi" },
+    { agent },
+  );
+  assert.match(created, /not_leader/);
+  assert.equal(client.created.length, 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -875,6 +1008,26 @@ test("cm_send reports hub routing errors but otherwise marks delivery unconfirme
     { agent },
   );
   assert.match(failedById, /^CrossMessage error: unknown_agent/);
+});
+
+test("cm_send reports a positive send_result instead of unconfirmed", async () => {
+  const { hooks, tools, getClient } = setup();
+  (hookOf(hooks, "agent/session-start").handler as SessionStartHook)(hookContext);
+  const client = getClient();
+  client.sendResult = {
+    t: "send_result",
+    status: "accepted",
+    envelope_id: "0192f3a4-5555-7abc-8def-0123456789ab",
+    seq: 44,
+  };
+
+  const sent = await toolNamed(tools, "cm_send").execute(
+    { to: "peer-host/dsh/reviewer", message: "hi" },
+    { agent },
+  );
+  assert.match(sent, /Hub accepted the send/);
+  assert.doesNotMatch(sent, /Delivery unconfirmed/);
+  assert.match(sent, /0192f3a4-5555-7abc-8def-0123456789ab/);
 });
 
 test("cm_inbox peeks by default and consumes when peek=false", async () => {
@@ -1272,9 +1425,27 @@ test("configFromEnv reads CM_* and sanitizes identity components", () => {
   assert.ok(config);
   assert.equal(config.hub, "ws://hub.example:8787");
   assert.equal(config.token, "shared-token");
+  assert.equal(config.protocol, 2);
   assert.equal(config.machine, "my-machine");
   assert.equal(config.harness, "dsh");
   assert.equal(config.agentName, "a-b");
+});
+
+test("configFromEnv reads protocol, role, and session-secret overrides", () => {
+  const config = configFromEnv({
+    CM_HUB: "ws://hub",
+    CM_TOKEN: "cm2_role_token",
+    CM_PROTOCOL: "1",
+    CM_REQUESTED_ROLE: "member",
+    CM_SESSION_SECRET: "secret-1",
+    CM_SEND_RESULT_TIMEOUT_MS: "2500",
+  } as NodeJS.ProcessEnv);
+
+  assert.ok(config);
+  assert.equal(config.protocol, 1);
+  assert.equal(config.requestedRole, "member");
+  assert.equal(config.sessionSecret, "secret-1");
+  assert.equal(config.sendResultTimeoutMs, 2500);
 });
 
 test("configFromEnv disables the plugin without hub or token", () => {
@@ -1299,6 +1470,11 @@ test("configFromEnv reads CM_SEND_CONFIRM_MS with a 1000 ms default", () => {
   assert.equal(
     configFromEnv({ ...base, CM_SEND_CONFIRM_MS: "not-a-number" })?.sendConfirmMs,
     1000,
+  );
+  assert.equal(configFromEnv(base)?.sendResultTimeoutMs, 5000);
+  assert.equal(
+    configFromEnv({ ...base, CM_SEND_RESULT_TIMEOUT_MS: "0" })?.sendResultTimeoutMs,
+    0,
   );
   assert.equal(configFromEnv(base)?.push, true);
   assert.equal(configFromEnv({ ...base, CM_PUSH: "off" })?.push, false);
@@ -1335,4 +1511,18 @@ test("configFromObject reads the DSH profile config block", () => {
   assert.equal(configFromObject({ token: "token" }), null);
   assert.equal(configFromObject(null), null);
   assert.equal(configFromObject("not-an-object"), null);
+});
+
+test("configFromObject reads protocol, lineage role, and secret", () => {
+  const config = configFromObject({
+    hub: "ws://hub",
+    token: "cm2_role_token",
+    protocol: 1,
+    requestedRole: "member",
+    sessionSecret: "secret-2",
+  });
+  assert.ok(config);
+  assert.equal(config.protocol, 1);
+  assert.equal(config.requestedRole, "member");
+  assert.equal(config.sessionSecret, "secret-2");
 });

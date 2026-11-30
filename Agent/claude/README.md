@@ -11,11 +11,12 @@
   leader-only tools inside Task subagents (`PreToolUse`).
 - **CLI** (`crossmessage`) — a small operator tool for testing and debugging.
 
-Status: the current code implements the **2026-11-29 v2 draft** (per-agent
-credentials, `CM_CREDENTIAL`). The **2026-11-30 trust-model revision** is the
-target: `CM_TOKEN` carries the global token or a role token, sessions declare
-`requested_role`, child sessions are members, and `cm_create`/`cm_wake` are
-leader-only. The revision is not implemented yet.
+Status: the code implements the **2026-11-30 trust-model revision**.
+`CM_TOKEN` carries the shared global token or a `cm2_...` role token, protocol 2
+is used under both trust policies (with MessagePack negotiation), sessions
+declare an optional lower `requested_role`, child sessions are members, and
+`cm_create`/`cm_wake` are leader-only. `CM_PROTOCOL=1` remains available as a
+legacy fallback for a pre-revision shared-trust hub.
 
 The MCP server keeps one WebSocket control connection to the hub. Incoming
 messages are written to a local spool and are **not** acked there. When the
@@ -59,9 +60,12 @@ token is never written to logs or printed.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CM_HUB` | `ws://127.0.0.1:8787` | Hub address. `ws://`, `wss://`, `http://`, `https://`, or bare `host:port`; HTTP and WebSocket use the same port. |
-| `CM_TOKEN` | *(required)* | In `shared`, the global hub token; in `credential`, a role token (`cm2_...`) issued by `cmctl`. |
-| `CM_SESSION_SECRET` | — | Headless binding secret issued by the Hub (v2 revision); persisted with the local session id. |
-| `CM_CODEC` | auto | `json` or `msgpack`. The default offers both (msgpack first). |
+| `CM_TOKEN` | *(required)* | In `shared`, the global hub token; in `credential`, a role token (`cm2_...`) issued by `cmctl`. The same token authenticates the HTTP file and leader-control planes. |
+| `CM_PROTOCOL` | `2` | `2` (both trust policies) or `1` (legacy, `shared` only). |
+| `CM_REQUESTED_ROLE` | — | Optional `member` or `leader`; may only lower the token's role. |
+| `CM_SESSION_ID` | `CLAUDE_CODE_SESSION_ID` | Stable session-bind id. Headless runs without one persist a generated id locally. |
+| `CM_SESSION_SECRET` | — | Headless binding proof issued by the Hub (or injected by `cm-proxy`); persisted with the local session id. |
+| `CM_CODEC` | auto | `json` or `msgpack`. Protocol 2 offers both (msgpack first); v1 is JSON-only. |
 | `CM_ROOMS` | — | Comma-separated rooms to join at registration (v2). |
 | `CM_MACHINE` | `socket.gethostname()` | Address component. |
 | `CM_HARNESS` | `claude-code` | Address component. |
@@ -117,6 +121,14 @@ replacing `<repo>`. It registers:
 
 - `UserPromptSubmit` → `crossmessage-hook user-prompt-submit`
 - `Stop` → `crossmessage-hook stop`
+- `PreToolUse` (matcher `mcp__crossmessage__cm_(create|wake)`) →
+  `crossmessage-hook pre-tool-use`
+
+The `PreToolUse` hook denies `cm_create` and `cm_wake` when the hook input
+identifies a Task subagent (`agent_id` / `agent_type`) or the subagent shell
+environment sets `CLAUDE_CODE_CHILD_SESSION=1`. The MCP server shares the
+parent's connection and cannot tell the caller apart, so the hook is the
+enforcement point.
 
 Put `CM_TOKEN` in the shell environment that starts Claude Code (or in the
 settings `env` block for local-only use). The example deliberately omits the

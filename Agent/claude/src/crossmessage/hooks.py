@@ -2,8 +2,13 @@
 
 ``UserPromptSubmit`` reads spooled peer messages, emits them as
 ``additionalContext``, and marks the shown messages consumed.  ``Stop`` writes
-``idle`` to the spool status file.  Both hooks always exit 0 and never write
-diagnostics to stdout: a broken hub must not break the user's prompt.
+``idle`` to the spool status file.  ``PreToolUse`` denies the leader-only
+CrossMessage tools (``cm_create``/``cm_wake``) when the hook input identifies a
+Task subagent: a subagent shares the parent's process, session id, and MCP
+connection, so the MCP server cannot tell the caller apart.
+
+All hooks always exit 0 and never write diagnostics to stdout: a broken hub
+must not break the user's prompt.
 
 Messages marked in the spool's ``pushed/`` directory are being delivered
 actively through the session's inbox socket; the hook skips them so a prompt
@@ -13,6 +18,7 @@ that lands mid-push cannot show the same envelope twice.
 from __future__ import annotations
 
 import json
+import os
 import sys
 from typing import Any, Mapping, Sequence
 
@@ -27,6 +33,9 @@ from .spool import Spool, default_spool_dir
 MAX_HOOK_MESSAGES = 20
 MAX_HOOK_CONTEXT_BYTES = 8192
 TRUNCATION_SUFFIX = "\n[message truncated to fit the hook context budget]"
+
+# Protocol v2 §6.6: only leaders may create or wake sessions.
+LEADER_ONLY_TOOLS = frozenset({"cm_create", "cm_wake"})
 
 
 def _read_input() -> dict[str, Any]:
@@ -49,6 +58,8 @@ def _normalize_event(name: str) -> str:
         return "prompt"
     if compact == "stop":
         return "stop"
+    if compact == "pretooluse":
+        return "pretooluse"
     return ""
 
 
@@ -136,6 +147,65 @@ def _handle_stop(data: Mapping[str, Any]) -> None:
     spool.write_status("idle")
 
 
+def _is_leader_tool(tool_name: str) -> bool:
+    """Match both ``cm_create`` and ``mcp__crossmessage__cm_create``."""
+
+    parts = tool_name.strip().split("__")
+    if not parts or parts[-1] not in LEADER_ONLY_TOOLS:
+        return False
+    if len(parts) == 1:
+        return True
+    return any("crossmessage" in part.lower() for part in parts[:-1])
+
+
+def _is_subagent(data: Mapping[str, Any]) -> bool:
+    """True inside a Task subagent.
+
+    Claude Code 2.1.332 gives subagent tool hooks an ``agent_id`` and a
+    ``transcript_path`` under ``.../subagents/``. ``agent_type`` is checked
+    explicitly so a main-session value such as ``main`` is not misclassified.
+    The environment variable is only a last-resort fallback for hosts that omit
+    those fields.
+    """
+
+    agent_id = data.get("agent_id")
+    if isinstance(agent_id, str) and agent_id.strip():
+        return True
+    agent_type = data.get("agent_type")
+    if isinstance(agent_type, str):
+        kind = agent_type.strip().lower()
+        if kind and kind != "main":
+            return True
+    transcript = data.get("transcript_path")
+    if isinstance(transcript, str):
+        normalized = transcript.replace("\\", "/").lower()
+        if "/subagents/" in normalized:
+            return True
+    return os.environ.get("CLAUDE_CODE_CHILD_SESSION") == "1"
+
+
+def _handle_pretooluse(data: Mapping[str, Any]) -> None:
+    tool_name = data.get("tool_name")
+    if not isinstance(tool_name, str) or not _is_leader_tool(tool_name):
+        return
+    if not _is_subagent(data):
+        return
+    output = {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                "CrossMessage leader-only tools (cm_create, cm_wake) are "
+                "unavailable inside a Task subagent. Ask the parent session or "
+                "the local user to create or wake a session."
+            ),
+        }
+    }
+    sys.stdout.write(json.dumps(output, ensure_ascii=False))
+    sys.stdout.write("\n")
+    sys.stdout.flush()
+
+
 def main(argv: list[str] | None = None) -> int:
     """Entry point for ``crossmessage-hook``.  Always returns 0."""
 
@@ -148,6 +218,8 @@ def main(argv: list[str] | None = None) -> int:
             _handle_prompt(data)
         elif event == "stop":
             _handle_stop(data)
+        elif event == "pretooluse":
+            _handle_pretooluse(data)
         # Unknown events are ignored: hooks must be no-ops rather than failures.
     except BaseException:  # noqa: BLE001 - never break the user's prompt
         pass

@@ -154,6 +154,7 @@ async def make_client(hub: HubFixture) -> Any:
         harness: str = "claude-code",
         machine: str = "test-machine",
         confirm_timeout: float = 0.0,
+        protocol: int = 2,
     ) -> HubClient:
         identity = Identity(machine=machine, harness=harness, name=name)
         client = HubClient(
@@ -166,6 +167,9 @@ async def make_client(hub: HubFixture) -> Any:
             backoff_initial=0.1,
             backoff_max=1.0,
             send_confirm_timeout=confirm_timeout,
+            # Protocol 2 exercises the revision; tests that pin v1 semantics
+            # pass protocol=1 explicitly.
+            protocol=protocol,
         )
         await client.start()
         await client.wait_connected(10.0)
@@ -374,6 +378,7 @@ async def test_application_pings_receive_pongs(hub: HubFixture) -> None:
         ping_interval=0.05,
         pong_timeout=0.5,
         connect_timeout=5.0,
+        protocol=1,
     )
     await client.start()
     try:
@@ -401,6 +406,7 @@ async def test_client_reconnects_after_hub_restart(tmp_path: Path) -> None:
         connect_timeout=2.0,
         backoff_initial=0.05,
         backoff_max=0.2,
+        protocol=1,
     )
     restarted: subprocess.Popen[bytes] | None = None
     try:
@@ -448,11 +454,11 @@ async def test_send_unknown_agent_id_fails_with_confirmed_error(
 async def test_send_offline_address_fails_with_confirmed_error(
     hub: HubFixture, make_client: Any
 ) -> None:
-    beta = await make_client("beta", confirm_timeout=0.0)
+    beta = await make_client("beta", confirm_timeout=0.0, protocol=1)
     address = beta.identity.address
     await beta.close()
 
-    alpha = await make_client("alpha", confirm_timeout=2.0)
+    alpha = await make_client("alpha", confirm_timeout=2.0, protocol=1)
     with pytest.raises(CrossMessageError) as info:
         await alpha.send(address, "hello")
 

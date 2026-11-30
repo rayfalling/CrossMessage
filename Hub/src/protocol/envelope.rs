@@ -3,6 +3,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::auth::Role;
+
 fn default_true() -> bool {
     true
 }
@@ -22,6 +24,9 @@ pub struct AgentInfo {
     /// Opaque host session reference used for wake (v2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<String>,
+    /// Headless binding secret issued by the Hub (v2 revision).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_secret: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +61,9 @@ pub struct AgentSummary {
     pub harness: String,
     /// Short agent name (the third address component).
     pub name: String,
+    /// Effective role (v2 revision).
+    #[serde(default)]
+    pub role: Role,
     pub status: AgentStatus,
     pub last_seen: i64,
     #[serde(default)]
