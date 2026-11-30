@@ -144,7 +144,7 @@ async fn run_connection(runtime: Arc<Runtime>) -> Result<ConnectionEnd> {
         .with_context(|| format!("connecting to {url}"))?;
     let (mut sink, mut stream) = ws.split();
     let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-    runtime.set_outbound(Some(tx));
+    runtime.set_outbound(Some(tx.clone()));
     let writer = tokio::spawn(async move {
         while let Some(text) = rx.recv().await {
             if sink.send(Message::Text(text.into())).await.is_err() {
@@ -206,6 +206,24 @@ async fn run_connection(runtime: Arc<Runtime>) -> Result<ConnectionEnd> {
                     runtime.handle_command(*command).await;
                 });
             }
+            IncomingFrame::LogQuery { request_id, launch_id, after, limit } => {
+                let runtime = Arc::clone(&runtime);
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    let result = handle_log_query(&runtime, &launch_id, after, limit).await;
+                    let frame = crate::frames::LogResult {
+                        t: "log_result",
+                        request_id,
+                        launch_id,
+                        events: result.0,
+                        total: result.1,
+                        error: result.2,
+                    };
+                    if let Ok(json) = serde_json::to_string(&frame) {
+                        let _ = tx.send(json);
+                    }
+                });
+            }
             IncomingFrame::Error { code, message } => {
                 tracing::warn!(%code, %message, "hub error on proxy channel");
                 if is_terminal_error(&code) {
@@ -232,4 +250,42 @@ fn is_terminal_error(code: &str) -> bool {
             | "proxy_machine_mismatch"
             | "protocol_mismatch"
     )
+}
+
+/// Read structured events from `<launch_id>.events.jsonl`, returning
+/// (events, total, error).
+async fn handle_log_query(
+    runtime: &Runtime,
+    launch_id: &str,
+    after: Option<u64>,
+    limit: Option<usize>,
+) -> (Vec<serde_json::Value>, usize, Option<String>) {
+    let Some(path) = runtime.events_jsonl_path(launch_id) else {
+        return (vec![], 0, Some("log_dir not configured".to_string()));
+    };
+    let content = match tokio::fs::read_to_string(&path).await {
+        Ok(c) => c,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (vec![], 0, None);
+        }
+        Err(err) => {
+            return (vec![], 0, Some(format!("read error: {err}")));
+        }
+    };
+    let after_seq = after.unwrap_or(0);
+    let max = limit.unwrap_or(2000);
+    let mut events = Vec::new();
+    let mut total = 0usize;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() { continue; }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        total += 1;
+        let seq = val.get("seq").and_then(|v| v.as_u64()).unwrap_or(total as u64);
+        if seq <= after_seq { continue; }
+        if events.len() < max {
+            events.push(val);
+        }
+    }
+    (events, total, None)
 }

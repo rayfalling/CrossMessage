@@ -905,6 +905,11 @@ impl Runtime {
         restrict_private(&path);
         Ok(Some(path))
     }
+
+    /// Return the path to the structured events file for a launch, if log_dir is configured.
+    pub fn events_jsonl_path(&self, launch_id: &str) -> Option<PathBuf> {
+        self.config.log_dir.as_ref().map(|dir| dir.join(format!("{launch_id}.events.jsonl")))
+    }
 }
 
 /// Child output may contain sensitive data; keep logs private where the OS

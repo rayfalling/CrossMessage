@@ -82,6 +82,14 @@ pub enum IncomingFrame {
         features: Vec<String>,
     },
     ProxyCmd(Box<ProxyCommand>),
+    LogQuery {
+        request_id: String,
+        launch_id: String,
+        #[serde(default)]
+        after: Option<u64>,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
     Error {
         #[serde(default)]
         code: String,
@@ -280,6 +288,45 @@ where
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Hub → proxy: query structured events from a launch's `.events.jsonl`.
+#[derive(Debug, Serialize)]
+pub struct LogQuery {
+    pub t: &'static str,
+    pub request_id: String,
+    pub launch_id: String,
+    /// Return events with seq_in_file > after (0 = all).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after: Option<u64>,
+    /// Max events to return.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<usize>,
+}
+
+impl LogQuery {
+    #[allow(dead_code)]
+    pub fn new(request_id: &str, launch_id: &str) -> Self {
+        Self {
+            t: "log_query",
+            request_id: request_id.to_string(),
+            launch_id: launch_id.to_string(),
+            after: None,
+            limit: None,
+        }
+    }
+}
+
+/// proxy → Hub: response to a `log_query`.
+#[derive(Debug, Serialize)]
+pub struct LogResult {
+    pub t: &'static str,
+    pub request_id: String,
+    pub launch_id: String,
+    pub events: Vec<serde_json::Value>,
+    pub total: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[cfg(test)]
