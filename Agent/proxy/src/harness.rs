@@ -2,8 +2,10 @@
 //!
 //! Everything here is pure filesystem/string logic so it can be unit tested
 //! without spawning a process. The security rule is simple: a parameter value
-//! is substituted inside **one** argv element and never re-parsed, and NUL,
-//! CR, or LF are rejected everywhere.
+//! is substituted inside **one** argv element and never re-parsed. NUL is
+//! rejected everywhere; configured argv elements and session ids also reject
+//! CR/LF, but parameter values may contain newlines because they are never
+//! re-parsed.
 
 use std::collections::HashMap;
 use std::io::Write;
@@ -41,10 +43,10 @@ pub fn validate_placeholders(
 
 /// Validate one provided parameter value against its declared spec.
 pub fn validate_param(name: &str, spec: &ParamSpec, value: &str) -> Result<(), String> {
-    if has_control(value) {
-        return Err(format!(
-            "parameter {name} contains a control character (NUL, CR, or LF)"
-        ));
+    // Newlines are allowed: the value stays inside a single argv element and
+    // is never re-parsed. NUL cannot cross an exec boundary, so it is rejected.
+    if value.contains('\0') {
+        return Err(format!("parameter {name} contains a NUL character"));
     }
     if let Some(max) = spec.max_len
         && value.chars().count() > max
@@ -113,17 +115,21 @@ pub fn render_argv(
         for capture in PLACEHOLDER.captures_iter(arg) {
             let whole = capture.get(0).expect("placeholder capture");
             let name = capture.get(1).expect("placeholder capture").as_str();
-            let value = match params.get(name) {
-                Some(value) => value.as_str(),
-                None if name == "session" => session.ok_or_else(|| {
-                    "placeholder {session} is only valid for a resume command".to_string()
-                })?,
+            let (value, is_session) = match params.get(name) {
+                Some(value) => (value.as_str(), false),
+                None if name == "session" => (
+                    session.ok_or_else(|| {
+                        "placeholder {session} is only valid for a resume command".to_string()
+                    })?,
+                    true,
+                ),
                 None => return Err(format!("undeclared placeholder {{{name}}}")),
             };
-            if has_control(value) {
-                return Err(format!(
-                    "parameter {name} contains a control character (NUL, CR, or LF)"
-                ));
+            if is_session && has_control(value) {
+                return Err("session id contains a control character (NUL, CR, or LF)".to_string());
+            }
+            if !is_session && value.contains('\0') {
+                return Err(format!("parameter {name} contains a NUL character"));
             }
             rendered.push_str(&arg[last..whole.start()]);
             rendered.push_str(value);
@@ -318,13 +324,22 @@ mod tests {
     }
 
     #[test]
-    fn rejects_nul_cr_and_lf_in_values() {
+    fn rejects_nul_but_allows_newlines_in_values() {
         let argv = vec!["{prompt}".to_string()];
-        for value in ["a\0b", "a\nb", "a\rb"] {
+        let params = HashMap::from([("prompt".to_string(), "a\0b".to_string())]);
+        assert!(
+            render_argv(&argv, &params, &declared(&["prompt"]), None, true).is_err(),
+            "NUL must still be rejected"
+        );
+
+        for value in ["a\nb", "a\rb", "line 1\r\nline 2"] {
             let params = HashMap::from([("prompt".to_string(), value.to_string())]);
-            assert!(
-                render_argv(&argv, &params, &declared(&["prompt"]), None, true).is_err(),
-                "value {value:?} must be rejected"
+            let rendered = render_argv(&argv, &params, &declared(&["prompt"]), None, true)
+                .expect("newlines are allowed");
+            assert_eq!(
+                rendered,
+                vec![value],
+                "value stays inside one argv element unchanged"
             );
         }
     }

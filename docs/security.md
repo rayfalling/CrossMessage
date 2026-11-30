@@ -43,7 +43,7 @@ A teammate named `leader` is still a member; lineage, not the name, decides.
 - One daemon per machine (Windows service or Linux systemd). It is a peer of agents, not an agent: it has no member/leader token, does not appear in `/api/agents`, lookup, or presence, and is not addressable by `cm_send`.
 - It registers on an independent `/ws/proxy` channel with a random proxy token (`cmp_...`) bound to a machine code. In `shared`, registration is accepted without a token; in `credential`, both the token and the machine code must match.
 - Create, wake, and stop are Hub-generated control commands from a leader request. The proxy never derives a command from peer message content.
-- It resolves an operator-configured harness to a program path and executes it directly, never through a shell. Parameters are validated and substitute into one argv element; NUL and newline are rejected.
+- It resolves an operator-configured harness to a program path and executes it directly, never through a shell. Parameters are validated and substitute into one argv element; NUL is rejected. CR/LF in parameter values are allowed (multi-line prompts) because the value is never re-parsed; configured argv elements and session ids still reject CR/LF.
 - It writes the child's per-launch MCP configuration in the child's own working directory (Claude: `--mcp-config`; DSH: `CM_*` environment). It never overwrites a workspace `.mcp.json`.
 - Automatic create rejects a token-role mismatch in an existing workspace (`workspace_conflict`); several `member` sessions may share a directory. A manual user-started session may deliberately mix roles.
 - The proxy token is revocable; revoking it rejects future proxy registrations.

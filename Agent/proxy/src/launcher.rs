@@ -1528,6 +1528,7 @@ mod tests {
             env_allow: vec!["PATH".to_string()],
             max_runtime_ms: None,
             max_launches,
+            pty: false,
             params: HashMap::from([(
                 "prompt".to_string(),
                 ParamSpec {
@@ -1562,6 +1563,7 @@ mod tests {
             pid: None,
             started_at: Some(1),
             stop: None,
+            pty_writer: None,
             mcp_config: None,
         }
     }
@@ -1704,6 +1706,7 @@ mod tests {
             session_secret: String::new(),
             session: None,
             agent: None,
+            text: String::new(),
         };
         runtime.handle_stop(command.clone());
         let frame = receiver.try_recv().expect("result");
@@ -1735,6 +1738,7 @@ mod tests {
             session_secret: String::new(),
             session: None,
             agent: None,
+            text: String::new(),
         };
         let reject = runtime.prepare_wake(&command).err().expect("reject");
         assert_eq!(reject.code, "not_wakeable");
@@ -1758,6 +1762,7 @@ mod tests {
             session_secret: "secret".to_string(),
             session: None,
             agent: Some(agent()),
+            text: String::new(),
         }
     }
 

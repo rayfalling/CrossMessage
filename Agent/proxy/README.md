@@ -38,8 +38,10 @@ systemd unit; it reconnects with exponential backoff. A `kicked`,
 | `[[harness]]` | Name, `program`, `argv`, `resume_argv`, `config_mode`, `default_cwd`, `env_allow`, limits, parameter specs. |
 
 - `program` is executed directly into `argv` elements. A `{param}` value is
-  substituted inside a single argv element and is never re-parsed; NUL, CR,
-  and LF are rejected.
+  substituted inside a single argv element and is never re-parsed; NUL is
+  rejected. CR/LF are allowed in parameter values (for multi-line prompts)
+  because a value is never re-parsed; configured `argv`/`program` elements and
+  session ids still reject CR/LF.
 - Parameters are validated against `required`, `max_len`, and `pattern`.
   Undeclared parameters and placeholders are rejected.
 - `prompt` is a create field, not a `params` entry. A harness opts in by

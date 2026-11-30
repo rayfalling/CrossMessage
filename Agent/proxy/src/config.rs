@@ -454,8 +454,9 @@ fn default_mcp_server_name() -> String {
     "crossmessage".to_string()
 }
 
-/// Reject NUL, CR, and LF in values that end up in argv or environment
-/// variables.
+/// Reject NUL, CR, and LF in configured values (program, argv elements, and
+/// other config strings). Parameter values are checked separately in
+/// [`crate::harness::validate_param`], which rejects NUL but allows newlines.
 pub fn has_control(value: &str) -> bool {
     value.contains('\0') || value.contains('\n') || value.contains('\r')
 }
