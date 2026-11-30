@@ -1072,7 +1072,7 @@ fn spawn_plain_child(plan: &LaunchPlan, config: &ProxySection) -> Result<Child, 
             let path = path.clone();
             let written = Arc::clone(&written);
             tokio::spawn(async move {
-                pump_output(stdout, path, written, max).await;
+                pump_output_lines(stdout, path, written, max).await;
             });
         }
         if let Some(stderr) = child.stderr.take() {
@@ -1213,6 +1213,70 @@ where
     if let Some(mut handle) = file {
         let _ = handle.flush().await;
     }
+}
+
+/// Line-oriented output pump. JSON lines go to `<base>.events.jsonl`; all
+/// lines also go to the raw log at `path` (bounded by `max`).
+async fn pump_output_lines<R>(
+    reader: R,
+    path: PathBuf,
+    written: Arc<AtomicU64>,
+    max: u64,
+)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    use tokio::io::AsyncBufReadExt as _;
+
+    let events_path = path.with_extension("events.jsonl");
+    let mut raw_file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .await
+        .ok();
+    let mut events_file = tokio::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&events_path)
+        .await
+        .ok();
+
+    let mut lines = tokio::io::BufReader::new(reader).lines();
+    loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) | Err(_) => break,
+        };
+        let line_bytes = line.as_bytes();
+
+        // Write to raw log (bounded).
+        if let Some(ref mut f) = raw_file {
+            let used = written.load(Ordering::Relaxed);
+            if used < max {
+                let with_nl = format!("{line}\n");
+                let take = (with_nl.len() as u64).min(max - used) as usize;
+                if f.write_all(&with_nl.as_bytes()[..take]).await.is_err() {
+                    raw_file = None;
+                } else {
+                    written.fetch_add(take as u64, Ordering::Relaxed);
+                }
+            } else {
+                raw_file = None;
+            }
+        }
+
+        // Write JSON lines to structured events file.
+        if line_bytes.first() == Some(&b'{') {
+            if let Some(ref mut f) = events_file {
+                let with_nl = format!("{line}\n");
+                if f.write_all(with_nl.as_bytes()).await.is_err() {
+                    events_file = None;
+                }
+            }
+        }
+    }
+    if let Some(mut f) = raw_file { let _ = f.flush().await; }
+    if let Some(mut f) = events_file { let _ = f.flush().await; }
 }
 
 /// Unified child handle: either a tokio async child or a portable-pty sync child.
