@@ -454,67 +454,14 @@ body {
       <span class="filter-chip">最近活跃</span>
     </div>
     <div id="tree">
-
-      <div class="machine-group">
-        <div class="group-header"><span class="arrow">▾</span>au-server <span class="count">2</span></div>
-        <div class="harness-group">
-          <div class="group-header"><span class="arrow">▾</span>claude-code <span class="count">1</span></div>
-          <div class="agent-card selected">
-            <div class="agent-row1"><span class="status-dot busy"></span><span class="agent-name">job-7f3a</span><span class="agent-status busy">busy</span></div>
-            <div class="agent-row2">turn 12 · 2m ago <span class="subagent-badge">⚑ 2 subagents</span><span class="events">1,284 ev</span></div>
-          </div>
-        </div>
-        <div class="harness-group">
-          <div class="group-header"><span class="arrow">▸</span>dsh <span class="count">1</span></div>
-        </div>
-      </div>
-
-      <div class="machine-group">
-        <div class="group-header"><span class="arrow">▾</span>workstation-01 <span class="count">3</span></div>
-        <div class="harness-group">
-          <div class="group-header"><span class="arrow">▾</span>claude-code <span class="count">2</span></div>
-          <div class="agent-card">
-            <div class="agent-row1"><span class="status-dot online"></span><span class="agent-name">builder</span><span class="agent-status idle">idle</span></div>
-            <div class="agent-row2">turn 4 · 30s ago <span class="events">312 ev</span></div>
-          </div>
-          <div class="agent-card">
-            <div class="agent-row1"><span class="status-dot offline"></span><span class="agent-name">review</span><span class="agent-status">offline</span></div>
-            <div class="agent-row2">last seen 2h ago <span class="err-badge">✕ 1 err</span></div>
-          </div>
-        </div>
-        <div class="harness-group">
-          <div class="group-header"><span class="arrow">▸</span>dsh <span class="count">1</span></div>
-        </div>
-      </div>
-
-      <div class="machine-group">
-        <div class="group-header"><span class="arrow">▸</span>laptop <span class="count">1</span></div>
-      </div>
-
+      <!-- populated by JS -->
     </div>
   </div>
 
   <!-- 主区 -->
   <div id="content">
     <div id="agent-head">
-      <div class="title-row">
-        <h1>job-7f3a</h1>
-        <span class="addr">au-server / claude-code</span>
-        <span class="badge role-leader">leader</span>
-        <span class="badge pty">pty ✓</span>
-        <span class="badge">telemetry ✓</span>
-      </div>
-      <div class="meta-row">
-        <span><span class="k">cwd</span> ~/work/crossmessage</span>
-        <span><span class="k">model</span> claude-sonnet-5-5</span>
-        <span><span class="k">launch</span> 0192f3a4 · running · pid 48212</span>
-        <span><span class="k">uptime</span> 18m</span>
-      </div>
-      <div id="agent-actions">
-        <button class="btn accent">⏹ Stop</button>
-        <button class="btn">☀ Wake</button>
-        <button class="btn">⇄ 模型：claude-sonnet-5-5 ▾</button>
-      </div>
+      <div style="color:var(--text-dim);font-size:13px;">选择一个 Agent 查看详情</div>
     </div>
 
     <div id="tabs">
@@ -528,19 +475,7 @@ body {
     </div>
 
     <div id="view">
-      <div class="timeline-item"><span class="ts">12:04:11.201</span><span class="kind launch">agent.connected</span><span class="obj">hub</span><span class="summary">role=member · session 859f</span><span class="detail">v2 · msgpack</span></div>
-      <div class="timeline-item"><span class="ts">12:04:12.004</span><span class="kind launch">launch.running</span><span class="obj">proxy</span><span class="summary">pid 48212 · cm-proxy au-server</span><span class="detail"></span></div>
-      <div class="timeline-item"><span class="ts">12:04:12.480</span><span class="kind turn">turn.started</span><span class="obj">turn 1</span><span class="summary">"帮我检查 v2 协议的 retention 实现..."</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:04:13.412</span><span class="kind tool">tool.started</span><span class="obj">Bash</span><span class="summary">cargo test --all-targets</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:04:13.824</span><span class="kind tool">tool.completed</span><span class="obj">Bash</span><span class="summary"><span class="ok">ok</span> · 412ms · 95 passed</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:04:14.001</span><span class="kind usage">usage.reported</span><span class="obj">claude-sonnet-5-5</span><span class="summary">in 12,741 · out 53 · cache read 12,096</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:04:14.002</span><span class="kind usage">cache.hit</span><span class="obj">—</span><span class="summary">95.2% · read 12,096 / write 0</span></div>
-      <div class="timeline-item"><span class="ts">12:04:15.310</span><span class="kind subagent">subagent.started</span><span class="obj">Explore</span><span class="summary">child dsh-…d8b1 · depth 1</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:04:16.100</span><span class="kind task">task.started</span><span class="obj">build</span><span class="summary">cargo build --release</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:06:22.880</span><span class="kind operator">operator.input</span><span class="obj">hub · wanghaiwei</span><span class="summary">"跑一下 fmt 再提交" · pty inject</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:06:23.001</span><span class="kind turn">turn.started</span><span class="obj">turn 13</span><span class="summary">"跑一下 fmt 再提交"</span><span class="expand">›</span></div>
-      <div class="timeline-item"><span class="ts">12:06:41.320</span><span class="kind task">task.completed</span><span class="obj">build</span><span class="summary"><span class="ok">ok</span> · 145s · exit 0</span></div>
-      <div class="timeline-item"><span class="ts">12:07:02.118</span><span class="kind error">error</span><span class="obj">cm_send</span><span class="summary"><span class="fail">timeout</span> · peer workstation-01/review unreachable</span><span class="expand">›</span></div>
+      <div style="color:var(--text-dim);font-size:13px;padding:20px;">选择左侧 Agent 以查看 Timeline</div>
     </div>
 
     <div id="input-panel">
@@ -556,35 +491,7 @@ body {
 
   <!-- 右侧检查器 -->
   <div id="inspector">
-    <section>
-      <h3>Identity</h3>
-      <div class="kv"><span class="k">agent_id</span><span class="v">01a2…9f3a</span></div>
-      <div class="kv"><span class="k">address</span><span class="v">au-server/claude-code/job-7f3a</span></div>
-      <div class="kv"><span class="k">role</span><span class="v">leader</span></div>
-      <div class="kv"><span class="k">session</span><span class="v">859f…e2c1</span></div>
-    </section>
-    <section>
-      <h3>Launch</h3>
-      <div class="kv"><span class="k">launch_id</span><span class="v">0192f3a4</span></div>
-      <div class="kv"><span class="k">state</span><span class="v">running</span></div>
-      <div class="kv"><span class="k">pid</span><span class="v">48212</span></div>
-      <div class="kv"><span class="k">started</span><span class="v">12:04:12</span></div>
-      <div class="kv"><span class="k">proxy</span><span class="v">au-server</span></div>
-    </section>
-    <section>
-      <h3>Capabilities</h3>
-      <div>
-        <span class="cap on">✓ telemetry</span>
-        <span class="cap on">✓ operator_input</span>
-        <span class="cap on">✓ pty</span>
-        <span class="cap off">✕ model_switch</span>
-        <span class="cap off">✕ tasks</span>
-      </div>
-    </section>
-    <section>
-      <h3>Recent Errors</h3>
-      <div class="warn-item error">cm_send timeout · peer review unreachable (12:07)</div>
-    </section>
+    <!-- populated by JS -->
   </div>
 
 </div>
@@ -602,42 +509,385 @@ body {
 </div>
 
 <script>
-// 主题切换
+'use strict';
+
+// ── 主题 ──────────────────────────────────────────────────────────────
 const themeSelect = document.getElementById('theme-select');
-const saved = localStorage.getItem('cm-theme') || 'gruvbox-dark';
-document.documentElement.setAttribute('data-theme', saved);
-themeSelect.value = saved;
+const savedTheme = localStorage.getItem('cm-theme') || 'gruvbox-dark';
+document.documentElement.setAttribute('data-theme', savedTheme);
+themeSelect.value = savedTheme;
 themeSelect.addEventListener('change', () => {
-  const t = themeSelect.value;
-  document.documentElement.setAttribute('data-theme', t);
-  localStorage.setItem('cm-theme', t);
+  document.documentElement.setAttribute('data-theme', themeSelect.value);
+  localStorage.setItem('cm-theme', themeSelect.value);
 });
 
-// 输入面板
-const box = document.getElementById('input-box');
-const btn = document.getElementById('send-btn');
-box.addEventListener('input', () => { btn.disabled = box.value.trim().length === 0; });
-box.addEventListener('keydown', (e) => {
-  if (e.key === 'Enter' && !e.shiftKey && !btn.disabled) {
-    e.preventDefault();
-    console.log('inject:', box.value);
-    box.value = '';
-    btn.disabled = true;
+// ── 状态 ──────────────────────────────────────────────────────────────
+let token = sessionStorage.getItem('cm-token') || '';
+let selectedAgentId = null;
+let selectedLaunchId = null;
+let snapshot = { agents: [], launches: [], proxies: [] };
+let collapsedGroups = new Set();
+let refreshTimer = null;
+const REFRESH_MS = 3000;
+
+// ── 登录 ──────────────────────────────────────────────────────────────
+function showLogin() {
+  const main = document.getElementById('main');
+  main.innerHTML = `
+    <div style="margin:auto;padding:40px;max-width:400px;text-align:center;">
+      <div style="color:var(--accent-bright);font-size:18px;margin-bottom:24px;">▚ CrossMessage Hub</div>
+      <div style="color:var(--text-muted);margin-bottom:16px;font-size:13px;">输入 leader token 以继续</div>
+      <div style="display:flex;gap:8px;">
+        <input id="token-input" type="password" placeholder="Bearer token..."
+          style="flex:1;background:var(--bg);border:1px solid var(--border);border-radius:6px;
+                 padding:8px 12px;color:var(--text);font-family:var(--mono);font-size:13px;">
+        <button id="token-submit" class="btn accent" style="padding:8px 16px;">登录</button>
+      </div>
+      <div id="login-error" style="color:var(--red-bright);font-size:12px;margin-top:12px;"></div>
+    </div>`;
+  const inp = document.getElementById('token-input');
+  const sub = document.getElementById('token-submit');
+  const err = document.getElementById('login-error');
+  async function tryLogin() {
+    const t = inp.value.trim();
+    if (!t) return;
+    const res = await fetch('/api/ui/snapshot', { headers: { Authorization: 'Bearer ' + t } });
+    if (res.ok) {
+      token = t;
+      sessionStorage.setItem('cm-token', t);
+      restoreUI();
+      startPolling();
+    } else {
+      err.textContent = res.status === 401 || res.status === 403 ? '无效 token 或权限不足' : `错误 ${res.status}`;
+    }
   }
-});
+  sub.addEventListener('click', tryLogin);
+  inp.addEventListener('keydown', e => { if (e.key === 'Enter') tryLogin(); });
+}
 
-// 分组折叠
-document.querySelectorAll('.group-header').forEach(h => {
-  h.addEventListener('click', () => h.classList.toggle('collapsed'));
-});
+function restoreUI() {
+  location.reload(); // simplest: reload page, token is in sessionStorage
+}
 
-// tab 切换
+// ── API ───────────────────────────────────────────────────────────────
+async function fetchSnapshot() {
+  const res = await fetch('/api/ui/snapshot', { headers: { Authorization: 'Bearer ' + token } });
+  if (res.status === 401 || res.status === 403) { token = ''; sessionStorage.removeItem('cm-token'); showLogin(); return null; }
+  if (!res.ok) throw new Error('snapshot ' + res.status);
+  return res.json();
+}
+
+async function fetchHealth() {
+  const res = await fetch('/health');
+  if (!res.ok) return null;
+  return res.json();
+}
+
+// ── 渲染：左侧树 ──────────────────────────────────────────────────────
+function renderTree(agents, launches) {
+  const tree = document.getElementById('tree');
+  if (!tree) return;
+
+  // group by machine → harness
+  const machines = {};
+  for (const a of agents) {
+    if (!machines[a.machine]) machines[a.machine] = {};
+    if (!machines[a.machine][a.harness]) machines[a.machine][a.harness] = [];
+    machines[a.machine][a.harness].push(a);
+  }
+
+  // unbound launches (no agent_id match)
+  const agentIds = new Set(agents.map(a => a.id));
+  const unboundByMachine = {};
+  for (const l of launches) {
+    if (!l.agent_id || !agentIds.has(l.agent_id)) {
+      if (!unboundByMachine[l.machine]) unboundByMachine[l.machine] = [];
+      unboundByMachine[l.machine].push(l);
+    }
+  }
+
+  // launch lookup by agent_id
+  const launchByAgent = {};
+  for (const l of launches) { if (l.agent_id) launchByAgent[l.agent_id] = l; }
+
+  let html = '';
+  const allMachines = new Set([...Object.keys(machines), ...Object.keys(unboundByMachine)]);
+  for (const machine of [...allMachines].sort()) {
+    const mk = 'm:' + machine;
+    const collapsed = collapsedGroups.has(mk);
+    const harnesses = machines[machine] || {};
+    const totalAgents = Object.values(harnesses).reduce((s, arr) => s + arr.length, 0)
+      + (unboundByMachine[machine] || []).length;
+    html += `<div class="machine-group">
+      <div class="group-header${collapsed ? ' collapsed' : ''}" data-key="${mk}">
+        <span class="arrow">▾</span>${esc(machine)}
+        <span class="count">${totalAgents}</span>
+      </div>`;
+    if (!collapsed) {
+      for (const harness of Object.keys(harnesses).sort()) {
+        const hk = 'h:' + machine + '/' + harness;
+        const hCollapsed = collapsedGroups.has(hk);
+        const arr = harnesses[harness];
+        html += `<div class="harness-group">
+          <div class="group-header${hCollapsed ? ' collapsed' : ''}" data-key="${hk}">
+            <span class="arrow">▾</span>${esc(harness)}
+            <span class="count">${arr.length}</span>
+          </div>`;
+        if (!hCollapsed) {
+          for (const a of arr) {
+            const launch = launchByAgent[a.id];
+            const statusClass = a.status === 'busy' ? 'busy' : a.status === 'idle' ? 'online' : 'offline';
+            const statusLabel = a.status || 'offline';
+            const sel = selectedAgentId === a.id ? ' selected' : '';
+            html += `<div class="agent-card${sel}" data-agent-id="${a.id}" data-launch-id="${launch ? launch.launch_id : ''}">
+              <div class="agent-row1">
+                <span class="status-dot ${statusClass}"></span>
+                <span class="agent-name">${esc(a.name)}</span>
+                <span class="agent-status ${statusLabel}">${statusLabel}</span>
+              </div>
+              <div class="agent-row2">
+                <span>${esc(a.role)}</span>
+                ${launch ? `<span class="launch-state">${esc(launch.state)}</span>` : ''}
+              </div>
+            </div>`;
+          }
+        }
+        html += '</div>';
+      }
+      // unbound launches
+      const unbound = unboundByMachine[machine] || [];
+      if (unbound.length) {
+        html += `<div class="harness-group">
+          <div class="group-header" data-key="u:${machine}"><span class="arrow">▾</span>unbound launches <span class="count">${unbound.length}</span></div>`;
+        for (const l of unbound) {
+          html += `<div class="agent-card" data-launch-id="${l.launch_id}">
+            <div class="agent-row1"><span class="status-dot offline"></span><span class="agent-name">${esc(l.harness)}</span><span class="agent-status">${esc(l.state)}</span></div>
+            <div class="agent-row2"><span>${esc(l.cwd)}</span></div>
+          </div>`;
+        }
+        html += '</div>';
+      }
+    }
+    html += '</div>';
+  }
+
+  if (!html) html = '<div style="color:var(--text-dim);font-size:12px;padding:16px;">尚无注册 Agent</div>';
+  tree.innerHTML = html;
+
+  // 绑定折叠
+  tree.querySelectorAll('.group-header[data-key]').forEach(h => {
+    h.addEventListener('click', () => {
+      const k = h.dataset.key;
+      if (collapsedGroups.has(k)) collapsedGroups.delete(k); else collapsedGroups.add(k);
+      h.classList.toggle('collapsed');
+      // re-render subtree only
+      renderTree(snapshot.agents, snapshot.launches);
+    });
+  });
+
+  // 绑定选中
+  tree.querySelectorAll('.agent-card[data-agent-id]').forEach(card => {
+    card.addEventListener('click', () => {
+      selectedAgentId = card.dataset.agentId;
+      selectedLaunchId = card.dataset.launchId || null;
+      renderAgentDetail();
+      renderTree(snapshot.agents, snapshot.launches);
+    });
+  });
+}
+
+// ── 渲染：Agent 头部 ──────────────────────────────────────────────────
+function renderAgentDetail() {
+  const agent = snapshot.agents.find(a => a.id === selectedAgentId);
+  const launch = snapshot.launches.find(l => l.launch_id === selectedLaunchId)
+    || (agent ? snapshot.launches.find(l => l.agent_id === agent.id) : null);
+
+  if (agent) selectedLaunchId = launch ? launch.launch_id : null;
+
+  renderAgentHead(agent, launch);
+  renderInspector(agent, launch);
+  renderInputPanel(agent, launch);
+}
+
+function renderAgentHead(agent, launch) {
+  const head = document.getElementById('agent-head');
+  if (!head) return;
+  if (!agent) {
+    head.innerHTML = '<div style="color:var(--text-dim);font-size:13px;">选择一个 Agent 查看详情</div>';
+    return;
+  }
+  const hasPty = launch && launch.state === 'running';
+  head.innerHTML = `
+    <div class="title-row">
+      <h1>${esc(agent.name)}</h1>
+      <span class="addr">${esc(agent.machine)} / ${esc(agent.harness)}</span>
+      <span class="badge role-${agent.role}">${esc(agent.role)}</span>
+      ${hasPty ? '<span class="badge pty">pty ✓</span>' : ''}
+    </div>
+    <div class="meta-row">
+      ${launch ? `<span><span class="k">cwd</span> ${esc(launch.cwd)}</span>` : ''}
+      ${launch ? `<span><span class="k">launch</span> ${esc(launch.launch_id.slice(0,8))} · ${esc(launch.state)}</span>` : ''}
+      <span><span class="k">status</span> ${esc(agent.status)}</span>
+    </div>
+    <div id="agent-actions">
+      ${launch && (launch.state === 'running' || launch.state === 'starting')
+        ? `<button class="btn accent" id="btn-stop">⏹ Stop</button>`
+        : launch && launch.state === 'stopped'
+        ? `<button class="btn" id="btn-wake">☀ Wake</button>`
+        : ''}
+    </div>`;
+
+  document.getElementById('btn-stop')?.addEventListener('click', () => doStop(launch.launch_id));
+  document.getElementById('btn-wake')?.addEventListener('click', () => doWake(agent.id));
+}
+
+function renderInspector(agent, launch) {
+  const ins = document.getElementById('inspector');
+  if (!ins) return;
+  if (!agent) { ins.innerHTML = ''; return; }
+  ins.innerHTML = `
+    <section>
+      <h3>Identity</h3>
+      <div class="kv"><span class="k">agent_id</span><span class="v">${shortId(agent.id)}</span></div>
+      <div class="kv"><span class="k">address</span><span class="v">${esc(agent.address)}</span></div>
+      <div class="kv"><span class="k">role</span><span class="v">${esc(agent.role)}</span></div>
+    </section>
+    ${launch ? `<section>
+      <h3>Launch</h3>
+      <div class="kv"><span class="k">launch_id</span><span class="v">${shortId(launch.launch_id)}</span></div>
+      <div class="kv"><span class="k">state</span><span class="v">${esc(launch.state)}</span></div>
+      <div class="kv"><span class="k">harness</span><span class="v">${esc(launch.harness)}</span></div>
+      <div class="kv"><span class="k">cwd</span><span class="v" style="word-break:break-all">${esc(launch.cwd)}</span></div>
+    </section>` : ''}`;
+}
+
+function renderInputPanel(agent, launch) {
+  const panel = document.getElementById('input-panel');
+  if (!panel) return;
+  const canInput = launch && launch.state === 'running';
+  const box = document.getElementById('input-box');
+  const btn = document.getElementById('send-btn');
+  if (!canInput) {
+    if (box) box.disabled = true;
+    if (btn) { btn.disabled = true; btn.title = '仅运行中且 pty=true 的 launch 可注入'; }
+    return;
+  }
+  if (box) box.disabled = false;
+}
+
+// ── 渲染：状态栏 ──────────────────────────────────────────────────────
+function renderStatusBar(health) {
+  const sb = document.getElementById('statusbar');
+  if (!sb) return;
+  const online = snapshot.agents.filter(a => a.status !== 'offline').length;
+  const now = new Date();
+  const timeLocal = now.toTimeString().slice(0, 8);
+  const timeUTC = now.toUTCString().slice(17, 25);
+  sb.innerHTML = `
+    <span class="online">● connected</span>
+    <span class="sep">|</span>
+    <span>${online} / ${snapshot.agents.length} agents online</span>
+    <span class="sep">|</span>
+    <span>${snapshot.launches.length} launches</span>
+    <span class="sep">|</span>
+    <span>refresh ${REFRESH_MS / 1000}s</span>
+    ${health ? `<span class="sep">|</span><span>hub v${health.version} · uptime ${fmtUptime(health.uptime_ms)}</span>` : ''}
+    <span class="spacer"></span>
+    <span>${timeLocal} · ${timeUTC} UTC</span>`;
+}
+
+// ── 操作 ──────────────────────────────────────────────────────────────
+async function doStop(launchId) {
+  await fetch(`/api/launches/${launchId}/stop`, { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+  await poll();
+}
+
+async function doWake(agentId) {
+  await fetch(`/api/agents/${agentId}/wake`, { method: 'POST', headers: { Authorization: 'Bearer ' + token } });
+  await poll();
+}
+
+async function doInput(launchId, text) {
+  const res = await fetch(`/api/launches/${launchId}/input`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text }),
+  });
+  if (!res.ok) {
+    const j = await res.json().catch(() => ({}));
+    alert('注入失败: ' + (j?.error?.message || res.status));
+  }
+}
+
+// ── 轮询 ──────────────────────────────────────────────────────────────
+let health = null;
+async function poll() {
+  try {
+    const [snap, h] = await Promise.all([fetchSnapshot(), fetchHealth()]);
+    if (!snap) return;
+    snapshot = snap;
+    if (h) health = h;
+    renderTree(snapshot.agents, snapshot.launches);
+    if (selectedAgentId) renderAgentDetail();
+    renderStatusBar(health);
+  } catch (e) {
+    console.error('poll error', e);
+  }
+}
+
+function startPolling() {
+  poll();
+  if (refreshTimer) clearInterval(refreshTimer);
+  refreshTimer = setInterval(poll, REFRESH_MS);
+}
+
+// ── Tab 切换 (静态，P1 接入事件流) ───────────────────────────────────
 document.querySelectorAll('.tab').forEach(t => {
   t.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
   });
 });
+
+// ── 输入注入 ──────────────────────────────────────────────────────────
+const box = document.getElementById('input-box');
+const btn = document.getElementById('send-btn');
+box?.addEventListener('input', () => { if (btn) btn.disabled = !box.value.trim(); });
+box?.addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && btn && !btn.disabled) {
+    e.preventDefault();
+    const text = box.value;
+    box.value = '';
+    btn.disabled = true;
+    if (selectedLaunchId) doInput(selectedLaunchId, text);
+  }
+});
+btn?.addEventListener('click', () => {
+  const text = box.value;
+  if (!text.trim() || !selectedLaunchId) return;
+  box.value = '';
+  btn.disabled = true;
+  doInput(selectedLaunchId, text);
+});
+
+// ── 工具 ──────────────────────────────────────────────────────────────
+function esc(s) {
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}
+function shortId(id) { return id ? id.slice(0, 8) + '…' : '—'; }
+function fmtUptime(ms) {
+  if (!ms) return '—';
+  const s = Math.floor(ms / 1000);
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60);
+  return h ? `${h}h ${m}m` : `${m}m`;
+}
+
+// ── 启动 ──────────────────────────────────────────────────────────────
+if (token) {
+  startPolling();
+} else {
+  showLogin();
+}
 </script>
 </body>
 </html>
