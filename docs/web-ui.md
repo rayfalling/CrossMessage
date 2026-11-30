@@ -606,7 +606,15 @@ adapter → Hub：
 
 ### 13.2 仍待确认
 
-- **事件查询/历史归属**：建议 Hub 主索引 + 查询，cm-proxy 仅做 launch 原始日志 sidecar（见 §8.1）；是否接受？
+- ~~**事件查询/历史归属**~~（已确认 2026-11-30）：Hub 主索引，cm-proxy 不参与存储。事件经 HTTP POST 直接进 Hub EventStore（redb 持久化，7天保留）。理由：proxy 重启后日志断裂、跨 launch 查询必须合并、双写一致性代价高。
+
+### 13.3 低优先级任务积压
+
+| 任务 | 说明 | 依赖 |
+|---|---|---|
+| proxy WS 辅助查询 | 在 `/ws/proxy` 双向帧协议加 `log_query` / `log_result` 帧；Hub 在 EventStore 查不到（超出保留期）时向对应 proxy 发起本地日志查询；proxy 返回结构化 launch 事件作为补充；UI 合并显示并标注来源为 `proxy-local` | Hub 侧需先做结构化 launch 日志（proxy 当前只写 raw stdout/stderr） |
+| proxy 结构化 launch 日志 | `pump_output` 改为按行解析 JSON 事件（Claude Code 支持 `--output-format json`）；写入 `<launch_id>.jsonl`；支持 `log_query` 范围扫描 | — |
+| Hub EventStore 启动回放 | 启动时从 redb 恢复最近 N 条事件到内存 ring buffer，避免重启后 SSE 历史为空 | — |
 
 ---
 
