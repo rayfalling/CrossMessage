@@ -425,7 +425,7 @@ body {
 
 <div id="topbar">
   <div class="logo">▚ CrossMessage <span>hub</span></div>
-  <div class="live"><span class="dot"></span>live · 2s</div>
+  <div class="live"><span class="dot"></span>live · <span id="live-age">0s</span></div>
   <div class="spacer"></div>
   <button class="btn">⟳ 刷新</button>
   <button class="btn" id="btn-audit-export" title="下载今日审计日志">↓ 审计日志</button>
@@ -466,13 +466,13 @@ body {
     </div>
 
     <div id="tabs">
-      <div class="tab active">Timeline <span class="n">1.2k</span></div>
-      <div class="tab">Conversation <span class="n">12</span></div>
-      <div class="tab">Tools <span class="n">89</span></div>
-      <div class="tab">Usage</div>
-      <div class="tab">Subagents <span class="n">2</span></div>
-      <div class="tab">Tasks <span class="n">1</span></div>
-      <div class="tab">Raw</div>
+      <div class="tab active" data-tab="Timeline">Timeline</div>
+      <div class="tab" data-tab="Conversation">Conversation</div>
+      <div class="tab" data-tab="Tools">Tools</div>
+      <div class="tab" data-tab="Usage">Usage</div>
+      <div class="tab" data-tab="Subagents">Subagents</div>
+      <div class="tab" data-tab="Tasks">Tasks</div>
+      <div class="tab" data-tab="Raw">Raw</div>
     </div>
 
     <div id="view">
@@ -847,6 +847,9 @@ async function poll() {
     if (!snap) return;
     snapshot = snap;
     if (h) health = h;
+    lastPollTime = Date.now();
+    const el = document.getElementById('live-age');
+    if (el) el.textContent = '0s';
     renderTree(snapshot.agents, snapshot.launches);
     if (selectedAgentId) renderAgentDetail();
     renderStatusBar(health);
@@ -855,10 +858,37 @@ async function poll() {
   }
 }
 
+let lastPollTime = Date.now();
 function startPolling() {
   poll();
   if (refreshTimer) clearInterval(refreshTimer);
   refreshTimer = setInterval(poll, REFRESH_MS);
+  setInterval(() => {
+    const el = document.getElementById('live-age');
+    if (el) el.textContent = Math.round((Date.now() - lastPollTime) / 1000) + 's';
+  }, 1000);
+}
+
+function updateTabCounts() {
+  const counts = {
+    Timeline: timelineEvents.length,
+    Conversation: timelineEvents.filter(e => e.kind && e.kind.startsWith('turn.')).length,
+    Tools: timelineEvents.filter(e => e.kind && e.kind.startsWith('tool.')).length,
+    Subagents: timelineEvents.filter(e => e.kind && e.kind.startsWith('subagent.')).length,
+    Tasks: timelineEvents.filter(e => e.kind && e.kind.startsWith('task.')).length,
+  };
+  document.querySelectorAll('.tab[data-tab]').forEach(t => {
+    const name = t.dataset.tab;
+    const count = counts[name];
+    const existing = t.querySelector('.n');
+    if (count != null && count > 0) {
+      const label = count >= 1000 ? (count / 1000).toFixed(1) + 'k' : String(count);
+      if (existing) existing.textContent = label;
+      else t.insertAdjacentHTML('beforeend', ` <span class="n">${label}</span>`);
+    } else if (existing) {
+      existing.remove();
+    }
+  });
 }
 
 // ── Usage 聚合 ────────────────────────────────────────────────────────
@@ -999,6 +1029,7 @@ function connectSSE(agentId) {
   if (sseSource) { sseSource.close(); sseSource = null; }
   timelineEvents = [];
   usageByTurn = [];
+  updateTabCounts();
   renderTimeline();
 
   const url = `/api/agents/${agentId}/events?after=0&token=${encodeURIComponent(token)}`;
@@ -1010,6 +1041,7 @@ function connectSSE(agentId) {
       if (timelineEvents.length > 2000) timelineEvents.shift();
       accumulateUsage(ev);
       appendTimelineRow(ev);
+      updateTabCounts();
     } catch {}
   };
   src.onerror = () => {};
@@ -1109,14 +1141,14 @@ function fmtTs(ms) {
 function fmt(n) { return n != null ? Number(n).toLocaleString() : '—'; }
 
 // ── Tab 切换 ─────────────────────────────────────────────────────────
-document.querySelectorAll('.tab').forEach(t => {
+document.querySelectorAll('.tab[data-tab]').forEach(t => {
   t.addEventListener('click', () => {
     document.querySelectorAll('.tab').forEach(x => x.classList.remove('active'));
     t.classList.add('active');
-    const label = t.textContent.trim();
-    if (label.startsWith('Timeline') && selectedAgentId) {
+    const label = t.dataset.tab;
+    if (label === 'Timeline' && selectedAgentId) {
       connectSSE(selectedAgentId);
-    } else if (label.startsWith('Usage')) {
+    } else if (label === 'Usage') {
       renderUsagePanel();
     }
   });

@@ -21,7 +21,7 @@ use crate::http::{authenticate, error_response, require_leader};
 
 /// Serve the embedded HTML console at `/ui`.
 pub async fn ui_console() -> Response {
-    let html = include_str!("../../../docs/prototype/ui-v0.html");
+    let html = include_str!("../../web/index.html");
     (
         StatusCode::OK,
         [(header::CONTENT_TYPE, "text/html; charset=utf-8")],

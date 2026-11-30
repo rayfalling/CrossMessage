@@ -254,18 +254,22 @@ def identity_from_env(
     name = env.get("CM_AGENT") or ""
     if not name:
         name = derive_agent_name(workdir)
-    if _session_kind_is_child(env):
-        # A background/split-pane session is a separate process that inherits
-        # the same CM_AGENT. Give it a per-session suffix so teammates in one
-        # workspace do not fight over one address (protocol v2 §6.6).
-        session = (
-            env.get("CM_SESSION_ID")
-            or env.get("CLAUDE_CODE_SESSION_ID")
-            or ""
-        ).strip()
-        if session:
-            suffix = hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
-            name = f"{name}-{suffix}"[:64]
+    # Always add a per-session suffix when a session id is available so that
+    # two sessions in the same workspace (interactive or background) never
+    # fight over the same address.
+    session = (
+        env.get("CM_SESSION_ID")
+        or env.get("CLAUDE_CODE_SESSION_ID")
+        or ""
+    ).strip()
+    if session:
+        suffix = hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
+        name = f"{name}-{suffix}"[:64]
+    elif _session_kind_is_child(env):
+        # No session id but known to be a child — use a random suffix as
+        # fallback so it still doesn't collide with the parent.
+        import secrets
+        name = f"{name}-{secrets.token_hex(4)}"[:64]
     return Identity(
         machine=machine,
         harness=harness,

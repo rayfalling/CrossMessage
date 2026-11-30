@@ -306,9 +306,46 @@ async fn resolve_and_register(
         ));
     }
 
+    // In shared mode, if the agent reconnects with a new machine name but the
+    // same harness/name, migrate the old identity to the new address so the
+    // agent keeps its id and inbox instead of appearing as a new stranger.
+    let migrated_id = if existing_id.is_none() && info.id.is_none() {
+        let suffix = format!("/{}/{}", info.harness, info.name);
+        let found = state
+            .identities
+            .iter()
+            .find(|entry| {
+                let k = entry.key();
+                k.ends_with(&suffix) && *k != address
+            })
+            .map(|entry| *entry.value());
+        if let Some(old_id) = found {
+            // Remove the stale address binding; the new address is inserted below.
+            let old_address = state
+                .identities
+                .iter()
+                .find(|e| *e.value() == old_id && *e.key() != address)
+                .map(|e| e.key().clone());
+            if let Some(old_addr) = old_address {
+                state.identities.remove(&old_addr);
+                tracing::info!(
+                    old_address = %old_addr,
+                    new_address = %address,
+                    agent = %old_id,
+                    "migrating agent identity to new machine name"
+                );
+            }
+            Some(old_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // A claimed id may move an existing binding to a new address (rename
     // across reconnect). The session binding below is what authorizes it.
-    let id = match existing_id.or(info.id) {
+    let id = match existing_id.or(migrated_id).or(info.id) {
         Some(id) => id,
         None => Uuid::now_v7(),
     };
