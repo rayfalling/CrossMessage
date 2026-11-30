@@ -86,6 +86,18 @@ pub async fn run(
     };
     state.auth_conns.insert(conn_id, (agent_id, token_id));
 
+    // Emit agent.connected event for the UI timeline.
+    state.events.push(
+        agent_id,
+        "agent.connected",
+        "hub",
+        serde_json::json!({
+            "address": entry.address,
+            "role": format!("{:?}", entry.role).to_lowercase(),
+            "conn_id": conn_id,
+        }),
+    );
+
     let persisted_rooms = match state.store.rooms_for(agent_id).await {
         Ok(rooms) => rooms,
         Err(err) => {
@@ -1357,6 +1369,14 @@ pub(crate) async fn cleanup(state: &Arc<AppState>, entry: &Arc<AgentEntry>) {
     entry.cancel.cancel();
     state.auth_conns.remove(&entry.conn_id);
     let _ = state.registry.disconnect(entry.id, entry.conn_id);
+
+    // Emit agent.disconnected event for the UI timeline.
+    state.events.push(
+        entry.id,
+        "agent.disconnected",
+        "hub",
+        serde_json::json!({ "address": entry.address }),
+    );
 
     let _gate = state.identity_gate.lock().await;
     if let Some(current) = state.registry.get(entry.id)

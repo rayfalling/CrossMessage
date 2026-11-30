@@ -134,6 +134,26 @@ export interface AgentState {
   wakePending: boolean;
 }
 
+/** Fire-and-forget telemetry POST to the Hub. Never throws. */
+function sendTelemetry(
+  hub: string,
+  token: string,
+  kind: string,
+  data: Record<string, unknown>,
+): void {
+  const body = JSON.stringify({
+    events: [{ kind, source: "dsh", ts: Date.now(), data }],
+  });
+  fetch(`${hub}/api/agents/telemetry`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body,
+  }).catch(() => {});
+}
+
 export interface PluginHooks {
   sessionStart(context: DshSessionHookContext): void;
   preStep(
@@ -743,13 +763,16 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     context: DshSessionHookContext,
     next: DshNext,
   ): Promise<DshStepDecision> {
-    // Some profiles (notably `dsh headless`) never emit `agent/session-start`.
-    // Initialize from the first pre-step so tools and delivery still work;
-    // sessionStart is idempotent for a session that already has state.
     sessionStart(context);
-    const decision = await next();
     const sessionId = sessionIdOf(context);
     const state = sessionId ? states.get(sessionId) : undefined;
+    if (state?.client.ready && config) {
+      sendTelemetry(config.hub, config.token, "turn.started", {
+        session: sessionId,
+        address: state.address,
+      });
+    }
+    const decision = await next();
     // The wake has been claimed by this step; a later message may wake again.
     if (state) state.wakePending = false;
     if (!decision || decision.kind !== "enter") return decision;
@@ -838,6 +861,12 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     if (!state) return;
     state.status = "idle";
     state.wakePending = false;
+    if (state.client.ready && config) {
+      sendTelemetry(config.hub, config.token, "turn.completed", {
+        session: sessionId,
+        address: state.address,
+      });
+    }
     try {
       if (state.client.ready) state.client.status("idle");
     } catch (error) {

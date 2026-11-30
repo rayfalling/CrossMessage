@@ -8,12 +8,14 @@
 //! after the proxy channel was briefly down.
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use portable_pty;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
@@ -48,7 +50,7 @@ struct LaunchTable {
     active: usize,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct LaunchRecord {
     launch_id: String,
     harness: String,
@@ -63,6 +65,20 @@ struct LaunchRecord {
     stop: Option<CancellationToken>,
     /// The per-launch MCP config written for this launch, if any.
     mcp_config: Option<PathBuf>,
+    /// PTY master writer; present only when the harness is configured with `pty = true`.
+    pty_writer: Option<Arc<StdMutex<Box<dyn std::io::Write + Send>>>>,
+}
+
+impl std::fmt::Debug for LaunchRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchRecord")
+            .field("launch_id", &self.launch_id)
+            .field("harness", &self.harness)
+            .field("state", &self.state)
+            .field("pid", &self.pid)
+            .field("pty", &self.pty_writer.is_some())
+            .finish()
+    }
 }
 
 /// Serializable launch state. The live `CancellationToken` and the generated
@@ -116,6 +132,7 @@ impl PersistedLaunch {
             started_at: self.started_at,
             stop: None,
             mcp_config: None,
+            pty_writer: None,
         }
     }
 }
@@ -327,6 +344,7 @@ impl Runtime {
             CommandKind::Create => self.handle_create(command).await,
             CommandKind::Wake => self.handle_wake(command).await,
             CommandKind::Stop => self.handle_stop(command),
+            CommandKind::Input => self.handle_input(command),
         }
     }
 
@@ -586,6 +604,7 @@ impl Runtime {
             started_at: None,
             stop: None,
             mcp_config: plan.mcp_config.clone(),
+            pty_writer: None,
         };
         let token = match self.reserve(record, &plan.harness) {
             Ok(token) => token,
@@ -599,8 +618,8 @@ impl Runtime {
         self.send(&ProxyResult::accepted(&command.request_id, &plan.launch_id));
         self.send(&ProxyEvent::new(&plan.launch_id, LaunchState::Starting));
 
-        let child = match spawn_child(&plan, &self.config) {
-            Ok(child) => child,
+        let (child, pty_writer) = match spawn_child(&plan, &self.config) {
+            Ok(pair) => pair,
             Err(message) => {
                 self.finish_without_child(&plan.launch_id, LaunchState::Failed, &message);
                 return;
@@ -614,6 +633,7 @@ impl Runtime {
                 record.state = LaunchState::Running;
                 record.pid = pid;
                 record.started_at = Some(started_at);
+                record.pty_writer = pty_writer.map(|m| Arc::new(StdMutex::new(m)));
             }
         }
         self.persist();
@@ -730,6 +750,50 @@ impl Runtime {
             }
         };
         match outcome {
+            Ok(()) => self.send(&ProxyResult::accepted(
+                &command.request_id,
+                &command.launch_id,
+            )),
+            Err(reject) => self.reject(&command, reject),
+        }
+    }
+
+    fn handle_input(&self, command: ProxyCommand) {
+        if command.text.is_empty() {
+            self.reject(
+                &command,
+                Reject::new("invalid_input", "text must not be empty"),
+            );
+            return;
+        }
+        let result = {
+            let table = self.table();
+            match table.launches.get(&command.launch_id) {
+                None => Err(Reject::new(
+                    "launch_not_found",
+                    format!("launch {} is unknown to this proxy", command.launch_id),
+                )),
+                Some(record) if !record.state.is_active() => Err(Reject::new(
+                    "not_running",
+                    format!("launch {} is not running", command.launch_id),
+                )),
+                Some(record) => match &record.pty_writer {
+                    None => Err(Reject::new(
+                        "unsupported",
+                        format!(
+                            "launch {} was not started with a PTY; harness does not support input injection",
+                            command.launch_id
+                        ),
+                    )),
+                    Some(writer) => {
+                        let mut w = writer.lock().unwrap_or_else(PoisonError::into_inner);
+                        w.write_all(command.text.as_bytes())
+                            .map_err(|err| Reject::new("write_failed", err.to_string()))
+                    }
+                },
+            }
+        };
+        match result {
             Ok(()) => self.send(&ProxyResult::accepted(
                 &command.request_id,
                 &command.launch_id,
@@ -967,7 +1031,18 @@ fn validate_rooms(rooms: &[String]) -> Result<Vec<String>, Reject> {
     Ok(out)
 }
 
-fn spawn_child(plan: &LaunchPlan, config: &ProxySection) -> Result<Child, String> {
+fn spawn_child(
+    plan: &LaunchPlan,
+    config: &ProxySection,
+) -> Result<(ChildHandle, Option<Box<dyn std::io::Write + Send>>), String> {
+    if plan.harness.pty {
+        spawn_pty_child(plan, config)
+    } else {
+        spawn_plain_child(plan, config).map(|c| (ChildHandle::Tokio(c), None))
+    }
+}
+
+fn spawn_plain_child(plan: &LaunchPlan, config: &ProxySection) -> Result<Child, String> {
     let mut command = Command::new(&plan.harness.program);
     command
         .args(&plan.argv)
@@ -1009,6 +1084,89 @@ fn spawn_child(plan: &LaunchPlan, config: &ProxySection) -> Result<Child, String
         }
     }
     Ok(child)
+}
+
+fn spawn_pty_child(
+    plan: &LaunchPlan,
+    config: &ProxySection,
+) -> Result<(ChildHandle, Option<Box<dyn std::io::Write + Send>>), String> {
+    use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+
+    let pty_system = native_pty_system();
+    let pair = pty_system
+        .openpty(PtySize {
+            rows: 24,
+            cols: 220,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .map_err(|err| format!("openpty: {err}"))?;
+
+    let mut cmd = CommandBuilder::new(&plan.harness.program);
+    for arg in &plan.argv {
+        cmd.arg(arg);
+    }
+    cmd.cwd(&plan.cwd);
+    for (key, value) in &plan.env {
+        cmd.env(key, value);
+    }
+    // portable_pty inherits no env by default; set PATH at minimum if not provided.
+    if !plan.env.iter().any(|(k, _)| k == "PATH") {
+        if let Ok(path) = std::env::var("PATH") {
+            cmd.env("PATH", path);
+        }
+    }
+
+    let child = pair
+        .slave
+        .spawn_command(cmd)
+        .map_err(|err| format!("failed to spawn {}: {err}", plan.harness.program))?;
+
+    let pid = child.process_id();
+
+    // Pump PTY output to log if requested.
+    if let Some(log_path) = &plan.log_path {
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|err| format!("pty clone reader: {err}"))?;
+        let log_path = log_path.clone();
+        let max = config.max_log_bytes;
+        std::thread::spawn(move || {
+            let written = Arc::new(AtomicU64::new(0));
+            let mut buf = vec![0u8; 8192];
+            let file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&log_path)
+                .ok();
+            let mut file = file;
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if let Some(ref mut f) = file {
+                            let used = written.load(Ordering::Relaxed);
+                            if used < max {
+                                let _ = f.write_all(&buf[..n]);
+                                written.fetch_add(n as u64, Ordering::Relaxed);
+                            } else {
+                                file = None;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let writer = pair
+        .master
+        .take_writer()
+        .map_err(|err| format!("pty take_writer: {err}"))?;
+    Ok((
+        ChildHandle::Pty(Some(child), pid),
+        Some(Box::new(writer) as Box<dyn std::io::Write + Send>),
+    ))
 }
 
 /// Copy child output into a bounded log file, always draining the pipe so the
@@ -1057,9 +1215,81 @@ where
     }
 }
 
+/// Unified child handle: either a tokio async child or a portable-pty sync child.
+enum ChildHandle {
+    Tokio(Child),
+    /// The child is wrapped in `Option` so we can move it into a wait thread.
+    Pty(Option<Box<dyn portable_pty::Child + Send>>, Option<u32>),
+}
+
+impl ChildHandle {
+    fn id(&self) -> Option<u32> {
+        match self {
+            ChildHandle::Tokio(c) => c.id(),
+            ChildHandle::Pty(_, pid) => *pid,
+        }
+    }
+
+    async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self {
+            ChildHandle::Tokio(c) => c.wait().await,
+            ChildHandle::Pty(c, _) => {
+                let mut child = c.take()
+                    .ok_or_else(|| std::io::Error::other("pty child already waited"))?;
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                std::thread::spawn(move || {
+                    let result = child.wait();
+                    let _ = tx.send(result);
+                });
+                let wait_status = rx
+                    .await
+                    .map_err(|_| std::io::Error::other("pty wait thread dropped sender"))??;
+                // Convert portable_pty exit code to std ExitStatus via a dummy command.
+                let code = wait_status.exit_code();
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::ExitStatusExt;
+                    Ok(std::process::ExitStatus::from_raw(code as i32))
+                }
+                #[cfg(windows)]
+                {
+                    // On Windows build a real ExitStatus by spawning cmd /c exit N.
+                    Ok(std::process::Command::new("cmd")
+                        .args(["/C", &format!("exit {code}")])
+                        .status()
+                        .unwrap_or_else(|_| std::process::Command::new("cmd")
+                            .args(["/C", "exit 0"])
+                            .status()
+                            .expect("cmd exit 0")))
+                }
+            }
+        }
+    }
+
+    async fn kill(&mut self) -> std::io::Result<()> {
+        match self {
+            ChildHandle::Tokio(c) => c.kill().await,
+            ChildHandle::Pty(c, _) => c.as_mut()
+                .ok_or_else(|| std::io::Error::other("pty child already waited"))?
+                .kill()
+                .map_err(std::io::Error::other),
+        }
+    }
+
+    fn start_kill(&mut self) -> std::io::Result<()> {
+        match self {
+            ChildHandle::Tokio(c) => c.start_kill(),
+            ChildHandle::Pty(c, _) => c.as_mut()
+                .ok_or_else(|| std::io::Error::other("pty child already waited"))?
+                .kill()
+                .map_err(std::io::Error::other),
+        }
+    }
+}
+
 async fn monitor(
     runtime: Arc<Runtime>,
-    mut child: Child,
+    mut child: ChildHandle,
     launch_id: String,
     stop: CancellationToken,
     grace: Duration,
@@ -1144,15 +1374,12 @@ async fn wait_runtime_limit(limit: Option<u64>) {
 /// SIGTERM first (Unix), then kill after the grace period. Windows has no
 /// graceful signal; `start_kill` maps to `TerminateProcess`.
 async fn terminate(
-    child: &mut Child,
+    child: &mut ChildHandle,
     grace: Duration,
 ) -> (LaunchState, Option<i32>, Option<String>) {
     #[cfg(unix)]
     {
         if let Some(pid) = child.id() {
-            // SAFETY: `kill` is called with the pid of a child we own; the
-            // return value is intentionally ignored (the process may have
-            // exited between the check and the call).
             unsafe {
                 libc::kill(pid as libc::pid_t, libc::SIGTERM);
             }

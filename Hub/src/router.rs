@@ -446,6 +446,7 @@ mod tests {
             admin_secret: String::new(),
             shutdown: CancellationToken::new(),
             started_at: Instant::now(),
+            events: crate::events::EventStore::new(),
         };
 
         let (sender, _sender_rx) = entry(info("sender"), 4096);
