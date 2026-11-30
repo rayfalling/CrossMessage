@@ -402,6 +402,39 @@ class TestIdentityFromEnv:
         assert identity.address == "m/codex/worker"
         assert identity.cwd == "/tmp/project"
 
+    def test_explicit_agent_with_session_id_stays_exact(self) -> None:
+        identity = identity_from_env(
+            {
+                "CM_MACHINE": "m",
+                "CM_HARNESS": "claude-code",
+                "CM_AGENT": "claude-code-01a22d47",
+                "CLAUDE_CODE_SESSION_ID": "session-1",
+            },
+            cwd="/tmp/project",
+        )
+        assert identity.address == "m/claude-code/claude-code-01a22d47"
+
+    def test_derived_agent_with_session_id_gets_suffix(self) -> None:
+        env = {"CM_MACHINE": "m", "CLAUDE_CODE_SESSION_ID": "session-1"}
+        identity = identity_from_env(env, cwd="/tmp/project")
+        base = derive_agent_name("/tmp/project")
+        assert identity.name.startswith(f"{base}-")
+        assert len(identity.name) == len(base) + 1 + 8
+        assert identity.name != base
+
+    def test_child_session_with_explicit_agent_gets_suffix(self) -> None:
+        identity = identity_from_env(
+            {
+                "CM_MACHINE": "m",
+                "CM_AGENT": "worker",
+                "CLAUDE_CODE_SESSION_ID": "session-1",
+                "CLAUDE_CODE_SESSION_KIND": "background",
+            },
+            cwd="/tmp/project",
+        )
+        assert identity.name.startswith("worker-")
+        assert identity.name != "worker"
+
     def test_fallback_is_deterministic(self) -> None:
         env = {"CM_MACHINE": "m", "CM_HARNESS": "claude-code"}
         first = identity_from_env(env, cwd="/tmp/project")

@@ -238,8 +238,11 @@ def identity_from_env(
     ``claude-code``, and ``CM_AGENT`` to ``claude-<sha256(cwd)[:8]>``.  The
     fallback is deterministic for a given working directory but collides when
     two agents run in the same directory; set ``CM_AGENT`` explicitly when that
-    matters.  When ``cwd`` is omitted, ``CLAUDE_PROJECT_DIR`` is preferred over
-    the process working directory so hooks and the MCP server can agree.
+    matters.  An explicit ``CM_AGENT`` is used exactly; a per-session suffix is
+    added only for derived names and background/child sessions, so a
+    proxy-launched child keeps the Hub-issued launch name.  When ``cwd`` is
+    omitted, ``CLAUDE_PROJECT_DIR`` is preferred over the process working
+    directory so hooks and the MCP server can agree.
     """
 
     env = os.environ if env is None else env
@@ -252,20 +255,25 @@ def identity_from_env(
         or os.getcwd()
     )
     name = env.get("CM_AGENT") or ""
+    explicit_name = bool(name)
     if not name:
         name = derive_agent_name(workdir)
-    # Always add a per-session suffix when a session id is available so that
-    # two sessions in the same workspace (interactive or background) never
-    # fight over the same address.
+    # Add a per-session suffix when a session id is available so that two
+    # derived-name sessions in the same workspace never fight over the same
+    # address.  An explicit CM_AGENT is honored exactly for normal sessions:
+    # proxy-launched children use the Hub-issued launch name, and the Hub scopes
+    # the child token to that exact address.  Background/child sessions still
+    # get a suffix so they cannot collide with their parent.
     session = (
         env.get("CM_SESSION_ID")
         or env.get("CLAUDE_CODE_SESSION_ID")
         or ""
     ).strip()
-    if session:
+    child = _session_kind_is_child(env)
+    if session and (not explicit_name or child):
         suffix = hashlib.sha256(session.encode("utf-8")).hexdigest()[:8]
         name = f"{name}-{suffix}"[:64]
-    elif _session_kind_is_child(env):
+    elif child:
         # No session id but known to be a child — use a random suffix as
         # fallback so it still doesn't collide with the parent.
         import secrets
