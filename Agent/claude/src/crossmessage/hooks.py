@@ -60,6 +60,8 @@ def _normalize_event(name: str) -> str:
         return "stop"
     if compact == "pretooluse":
         return "pretooluse"
+    if compact == "posttooluse":
+        return "posttooluse"
     return ""
 
 
@@ -126,25 +128,35 @@ def _handle_prompt(data: Mapping[str, Any]) -> None:
         if not spool.is_pushed(message_id)
     ][:MAX_HOOK_MESSAGES]
     context, consumed = build_context(entries)
-    if not context or not consumed:
-        return
-    output = {
-        "hookSpecificOutput": {
-            "hookEventName": "UserPromptSubmit",
-            "additionalContext": context,
+    if context and consumed:
+        output = {
+            "hookSpecificOutput": {
+                "hookEventName": "UserPromptSubmit",
+                "additionalContext": context,
+            }
         }
-    }
-    sys.stdout.write(json.dumps(output, ensure_ascii=False))
-    sys.stdout.write("\n")
-    sys.stdout.flush()
-    # Consume only after the context has been delivered to the harness.  If
-    # stdout fails (broken pipe), the messages stay pending for the next turn.
-    spool.consume(consumed)
+        sys.stdout.write(json.dumps(output, ensure_ascii=False))
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        spool.consume(consumed)
+
+    # Telemetry: turn.started
+    prompt = data.get("prompt", "")
+    if isinstance(prompt, str) and prompt:
+        _send_telemetry("turn.started", {
+            "prompt": prompt[:16384],
+            "turn": data.get("turn_number"),
+        })
 
 
 def _handle_stop(data: Mapping[str, Any]) -> None:
     spool = _spool_from_input(data)
     spool.write_status("idle")
+    # Telemetry: turn.completed
+    _send_telemetry("turn.completed", {
+        "stop_reason": data.get("stop_reason"),
+        "turn": data.get("turn_number"),
+    })
 
 
 def _is_leader_tool(tool_name: str) -> bool:
@@ -184,26 +196,101 @@ def _is_subagent(data: Mapping[str, Any]) -> bool:
     return os.environ.get("CLAUDE_CODE_CHILD_SESSION") == "1"
 
 
+# ── Telemetry ─────────────────────────────────────────────────────────
+
+TELEMETRY_MAX_BYTES = 16 * 1024
+TELEMETRY_TIMEOUT = 2.0  # seconds; hooks must not block the user's prompt
+
+
+def _send_telemetry(kind: str, data: dict[str, Any]) -> None:
+    """POST one telemetry event to the Hub. Fire-and-forget; never raises."""
+    import threading
+    import time
+    import urllib.error
+    import urllib.request
+
+    hub = os.environ.get("CM_HUB", "").rstrip("/")
+    token = os.environ.get("CM_TOKEN", "")
+    if not hub or not token:
+        return
+
+    payload_str = json.dumps(
+        {"events": [{"kind": kind, "source": "claude", "ts": int(time.time() * 1000), "data": data}]},
+        ensure_ascii=False,
+    )
+    if len(payload_str.encode()) > TELEMETRY_MAX_BYTES:
+        # Truncate oversized data fields rather than dropping the event.
+        for key in ("prompt", "args", "result"):
+            if key in data and isinstance(data[key], str) and len(data[key]) > 1024:
+                data[key] = data[key][:1024] + " [truncated]"
+        payload_str = json.dumps(
+            {"events": [{"kind": kind, "source": "claude", "ts": int(time.time() * 1000), "data": data}]},
+            ensure_ascii=False,
+        )
+
+    def _post() -> None:
+        try:
+            req = urllib.request.Request(
+                f"{hub}/api/agents/telemetry",
+                data=payload_str.encode(),
+                headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=TELEMETRY_TIMEOUT):
+                pass
+        except Exception:
+            pass  # telemetry must never break the hook
+
+    t = threading.Thread(target=_post, daemon=True)
+    t.start()
+    t.join(timeout=TELEMETRY_TIMEOUT + 0.5)
+
+
 def _handle_pretooluse(data: Mapping[str, Any]) -> None:
     tool_name = data.get("tool_name")
-    if not isinstance(tool_name, str) or not _is_leader_tool(tool_name):
+    if not isinstance(tool_name, str):
         return
-    if not _is_subagent(data):
-        return
-    output = {
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": (
-                "CrossMessage leader-only tools (cm_create, cm_wake) are "
-                "unavailable inside a Task subagent. Ask the parent session or "
-                "the local user to create or wake a session."
-            ),
+    # Block leader-only tools in subagents
+    if _is_leader_tool(tool_name) and _is_subagent(data):
+        output = {
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": (
+                    "CrossMessage leader-only tools (cm_create, cm_wake) are "
+                    "unavailable inside a Task subagent. Ask the parent session or "
+                    "the local user to create or wake a session."
+                ),
+            }
         }
-    }
-    sys.stdout.write(json.dumps(output, ensure_ascii=False))
-    sys.stdout.write("\n")
-    sys.stdout.flush()
+        sys.stdout.write(json.dumps(output, ensure_ascii=False))
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return
+    # Telemetry: tool.started
+    tool_input = data.get("tool_input", {})
+    _send_telemetry("tool.started", {
+        "tool": tool_name,
+        "call_id": data.get("tool_use_id"),
+        "args": json.dumps(tool_input, ensure_ascii=False)[:16384] if tool_input else None,
+    })
+
+
+def _handle_posttooluse(data: Mapping[str, Any]) -> None:
+    tool_name = data.get("tool_name")
+    if not isinstance(tool_name, str):
+        return
+    output = data.get("tool_response", {})
+    if isinstance(output, dict):
+        result_str = output.get("output") or output.get("content") or ""
+    else:
+        result_str = str(output)
+    _send_telemetry("tool.completed", {
+        "tool": tool_name,
+        "call_id": data.get("tool_use_id"),
+        "ok": not data.get("tool_error"),
+        "result": str(result_str)[:16384] if result_str else None,
+    })
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -220,6 +307,8 @@ def main(argv: list[str] | None = None) -> int:
             _handle_stop(data)
         elif event == "pretooluse":
             _handle_pretooluse(data)
+        elif event == "posttooluse":
+            _handle_posttooluse(data)
         # Unknown events are ignored: hooks must be no-ops rather than failures.
     except BaseException:  # noqa: BLE001 - never break the user's prompt
         pass

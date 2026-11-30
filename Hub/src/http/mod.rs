@@ -42,6 +42,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/ui/", get(web::ui_console))
         .route("/api/ui/snapshot", get(web::ui_snapshot))
         .route("/api/agents/{agent_id}/events", get(web::agent_events))
+        .route("/api/agents/telemetry", post(web::ingest_telemetry))
         .route("/api/agents", get(agents))
         .route("/api/lookup", get(agents::lookup))
         .route("/api/create", post(proxy_admin::create))

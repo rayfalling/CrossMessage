@@ -1,4 +1,5 @@
-//! Web UI: `/ui` console, `/api/ui/snapshot`, and `/api/agents/{id}/events` SSE.
+//! Web UI: `/ui` console, `/api/ui/snapshot`, `/api/agents/{id}/events` SSE,
+//! and `/api/agents/telemetry` ingest.
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -15,7 +16,8 @@ use tokio_stream::wrappers::BroadcastStream;
 use uuid::Uuid;
 
 use crate::AppState;
-use crate::http::{error_response, require_leader};
+use crate::events::AgentEvent;
+use crate::http::{authenticate, error_response, require_leader};
 
 /// Serve the embedded HTML console at `/ui`.
 pub async fn ui_console() -> Response {
@@ -114,3 +116,67 @@ pub async fn agent_events(
         .into_response()
 }
 
+#[derive(Deserialize)]
+pub struct TelemetryBatch {
+    pub events: Vec<TelemetryEvent>,
+}
+
+#[derive(Deserialize)]
+pub struct TelemetryEvent {
+    pub kind: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub ts: Option<i64>,
+    #[serde(default)]
+    pub data: serde_json::Value,
+}
+
+/// `POST /api/agents/telemetry` — ingest telemetry events from a Claude adapter.
+/// Accepts the agent's child token (member role). Batch max 100 events.
+pub async fn ingest_telemetry(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(batch): Json<TelemetryBatch>,
+) -> Response {
+    let identity = match authenticate(&state, &headers).await {
+        Ok(id) => id,
+        Err(err) => return error_response(&err),
+    };
+
+    // Resolve agent_id: prefer identity.agent_id (child token), else reject.
+    let Some(agent_id) = identity.agent_id else {
+        return error_response(&crate::error::HubError::InvalidFrame(
+            "telemetry requires a per-launch child token".to_string(),
+        ));
+    };
+
+    let events: Vec<_> = batch.events.into_iter().take(100).collect();
+    let now = crate::util::now_ms();
+
+    for ev in events {
+        if ev.kind.is_empty() {
+            continue;
+        }
+        let event = AgentEvent {
+            event_id: uuid::Uuid::now_v7(),
+            seq: 0,
+            ts: ev.ts.unwrap_or(now),
+            received_at: now,
+            agent_id,
+            kind: ev.kind,
+            source: if ev.source.is_empty() { "claude".to_string() } else { ev.source },
+            data: ev.data,
+        };
+        // seq is assigned by EventStore.push; set to 0 here.
+        let pushed = state.events.push(
+            agent_id,
+            &event.kind,
+            &event.source,
+            event.data.clone(),
+        );
+        let _ = pushed; // seq assigned internally
+    }
+
+    (StatusCode::OK, Json(serde_json::json!({"accepted": true}))).into_response()
+}
