@@ -22,6 +22,7 @@ export const conversationTab = {
       const promptWrap = h('div', { class: 'hidden' }, promptLabel, promptBubble);
 
       const toolsBar = h('div', { class: 'turn-tools-bar hidden' });
+      const questionsBox = h('div', { class: 'turn-questions hidden' });
 
       const replyLabel = h('div', { class: 'tool-section-label' });
       const replyBubble = h('div', { class: 'msg-bubble assistant' });
@@ -33,12 +34,14 @@ export const conversationTab = {
         h('div', { class: 'card-head' }, title, time, dur, stop, usage),
         promptWrap,
         toolsBar,
+        questionsBox,
         replyWrap,
       );
       card._refs = {
         title, time, dur, stop, usage,
         promptWrap, promptLabel, promptBubble,
         toolsBar,
+        questionsBox,
         replyWrap, replyLabel, replyBubble,
       };
       return card;
@@ -76,6 +79,36 @@ export const conversationTab = {
             setClass(chip, tc.status === 'failed' ? 'tool-chip fail' : 'tool-chip');
             const d = tc.durationMs != null ? ` ${fmtDuration(tc.durationMs)}` : (tc.status === 'running' ? ' …' : '');
             setText(chip, `${tc.tool}${d}`);
+          },
+        );
+      }
+
+      const qs = Array.isArray(turn.questions) ? turn.questions : [];
+      r.questionsBox.classList.toggle('hidden', !qs.length);
+      if (qs.length) {
+        reconcileKeyed(
+          r.questionsBox,
+          qs,
+          (q) => q.call_id || q.ts,
+          () => {
+            const head = h('div', { class: 'tool-section-label' });
+            const body = h('div', { class: 'msg-bubble question' });
+            const el = h('div', null, head, body);
+            el._refs = { head, body };
+            return el;
+          },
+          (qEl, q) => {
+            const status = q.answer != null ? `✓ ${t('questionAnswered')}` : `❓ ${t('waitingInput')}`;
+            setText(qEl._refs.head, `AskUserQuestion · ${status}`);
+            const lines = [];
+            for (const item of q.questions || []) {
+              lines.push(`${item.header ? `[${item.header}] ` : ''}${item.question || ''}`);
+              for (const opt of item.options || []) {
+                lines.push(`  • ${opt.label}${opt.description ? ` — ${opt.description}` : ''}`);
+              }
+            }
+            if (q.answer != null) lines.push(`\n→ ${q.answer}`);
+            setText(qEl._refs.body, lines.join('\n'));
           },
         );
       }

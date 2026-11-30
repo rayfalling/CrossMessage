@@ -152,6 +152,7 @@ export function shortId(id) {
 
 export function kindClass(kind) {
   if (!kind) return '';
+  if (kind === 'agent.question' || kind === 'agent.question_answered') return 'operator';
   if (kind.startsWith('agent.')) return 'conn';
   if (kind.startsWith('turn.')) return 'turn';
   if (kind.startsWith('tool.')) return 'tool';

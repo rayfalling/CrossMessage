@@ -5,13 +5,12 @@ import { verifyToken, fetchSnapshot, fetchHealth, eventStream, AuthError } from 
 import { mountTopbar } from './views/topbar.js';
 import { mountSidebar } from './views/sidebar.js';
 import { mountAgentHead } from './views/agent-head.js';
+import { mountQuestionBanner } from './views/question-banner.js';
 import { mountInspector } from './views/inspector.js';
 import { mountInputPanel } from './views/input-panel.js';
 import { mountStatusBar } from './views/statusbar.js';
 import { mountTabSystem, TABS } from './views/tabs/registry.js';
 import { createCommandPalette } from './views/command-palette.js';
-
-const REFRESH_MS = 3000;
 
 document.documentElement.lang = getLang() === 'zh' ? 'zh-CN' : 'en';
 
@@ -32,17 +31,28 @@ mountTopbar(topbarRoot, {
   onLogout: () => logout(),
 });
 
-mountStatusBar(statusbarRoot, { refreshMs: REFRESH_MS });
+mountStatusBar(statusbarRoot);
 
 function stopPolling() {
   if (pollTimer) { clearInterval(pollTimer); pollTimer = 0; }
 }
 
-function startPolling() {
+function schedulePollTimer() {
   stopPolling();
-  poll();
-  pollTimer = setInterval(poll, REFRESH_MS);
+  const ms = store.state.refreshMs;
+  if (ms > 0 && store.state.token) {
+    pollTimer = setInterval(poll, ms);
+  }
 }
+
+function startPolling() {
+  poll();
+  schedulePollTimer();
+}
+
+store.subscribe('refresh', () => {
+  schedulePollTimer();
+});
 
 async function poll() {
   if (polling || !store.state.token) return;
@@ -124,10 +134,11 @@ function mountConsoleView() {
 
   const sidebarEl = h('aside', { id: 'sidebar' });
   const agentHeadEl = h('div', { id: 'agent-head' });
+  const questionBannerEl = h('div', { id: 'question-banner' });
   const tabsEl = h('nav', { id: 'tabs' });
   const viewEl = h('section', { id: 'view' });
   const inputPanelEl = h('div', { id: 'input-panel' });
-  const contentEl = h('div', { id: 'content' }, agentHeadEl, tabsEl, viewEl, inputPanelEl);
+  const contentEl = h('div', { id: 'content' }, agentHeadEl, questionBannerEl, tabsEl, viewEl, inputPanelEl);
   const inspectorEl = h('aside', { id: 'inspector' });
 
   mainRoot.replaceChildren(sidebarEl, contentEl, inspectorEl);
@@ -135,6 +146,7 @@ function mountConsoleView() {
   const cleanups = [
     mountSidebar(sidebarEl),
     mountAgentHead(agentHeadEl, { onRefresh: () => poll() }),
+    mountQuestionBanner(questionBannerEl),
     mountTabSystem(tabsEl, viewEl),
     mountInputPanel(inputPanelEl),
     mountInspector(inspectorEl),

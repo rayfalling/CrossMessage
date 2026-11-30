@@ -5,6 +5,19 @@
 
 const MAX_EVENTS = 2000;
 
+function isInternalPrompt(s) {
+  const t = String(s || '').trimStart();
+  return (
+    t.startsWith('<command-name>') ||
+    t.startsWith('<command-message>') ||
+    t.startsWith('<local-command-') ||
+    t.startsWith('<system-reminder>') ||
+    t.startsWith('[Request interrupted by user')
+  );
+}
+
+const THINKING_STALE_MS = 120_000;
+
 export function createAggregator() {
   return {
     events: [],
@@ -21,6 +34,12 @@ export function createAggregator() {
     tasks: [],        // [{ key, taskId, kind, status, detail, startedAt, completedAt, durationMs }]
     taskById: new Map(),
     errors: [],       // recent error events (max 50)
+    activeTools: new Map(), // call_id -> tool_name
+    inTurn: false,
+    lastActivityTs: 0,
+    pendingQuestion: null,  // { call_id, ts, questions } | null
+    liveActivity: 'idle',   // idle | thinking | tool | waiting_input
+    currentTool: null,
     counts: {
       Timeline: 0,
       Conversation: 0,
@@ -49,7 +68,12 @@ function ingestOne(agg, ev) {
   const kind = ev.kind || '';
 
   if (kind === 'turn.started') {
+    if (isInternalPrompt(d.prompt)) {
+      return true;
+    }
     const turnNum = d.turn ?? agg.turns.length + 1;
+    agg.inTurn = true;
+    if (ev.ts) agg.lastActivityTs = ev.ts;
     agg.turns.push({
       key: `turn-${ev.seq || ev.event_id}`,
       turn: turnNum,
@@ -60,8 +84,31 @@ function ingestOne(agg, ev) {
       reply: d.reply || '',
       stopReason: null,
       tools: [],
+      questions: [],
       usage: null,
     });
+  } else if (kind === 'turn.message') {
+    agg.inTurn = true;
+    if (ev.ts) agg.lastActivityTs = ev.ts;
+    let cur = agg.turns[agg.turns.length - 1];
+    if (!cur || cur.completedAt != null) {
+      cur = {
+        key: `turn-${ev.seq || ev.event_id}`,
+        turn: d.turn ?? agg.turns.length + 1,
+        startedAt: ev.ts,
+        completedAt: null,
+        durationMs: null,
+        prompt: '',
+        reply: '',
+        stopReason: null,
+        tools: [],
+        questions: [],
+        usage: null,
+      };
+      agg.turns.push(cur);
+    }
+    const piece = d.text || d.reply || '';
+    if (piece) cur.reply = cur.reply ? `${cur.reply}\n\n${piece}` : piece;
   } else if (kind === 'turn.completed') {
     let cur = agg.turns[agg.turns.length - 1];
     if (!cur || cur.completedAt != null) {
@@ -75,6 +122,7 @@ function ingestOne(agg, ev) {
         reply: '',
         stopReason: null,
         tools: [],
+        questions: [],
         usage: null,
       };
       agg.turns.push(cur);
@@ -85,12 +133,21 @@ function ingestOne(agg, ev) {
     if (d.reply || d.assistant_text || d.response) {
       cur.reply = d.reply || d.assistant_text || d.response;
     }
+    if (d.stop_reason !== 'tool_use') {
+      agg.inTurn = false;
+      agg.activeTools.clear();
+      agg.pendingQuestion = null;
+    }
   } else if (kind === 'tool.started') {
+    agg.inTurn = true;
+    if (ev.ts) agg.lastActivityTs = ev.ts;
     const callId = d.call_id || `seq-${ev.seq}`;
+    const toolName = d.tool || 'unknown';
+    agg.activeTools.set(callId, toolName);
     const item = {
       key: `tool-${callId}-${ev.seq}`,
       callId,
-      tool: d.tool || 'unknown',
+      tool: toolName,
       status: 'running',
       startedAt: ev.ts,
       completedAt: null,
@@ -103,8 +160,28 @@ function ingestOne(agg, ev) {
     if (d.call_id) agg.toolByCallId.set(d.call_id, item);
     const curTurn = agg.turns[agg.turns.length - 1];
     if (curTurn && curTurn.completedAt == null) curTurn.tools.push(item);
+    if (toolName === 'AskUserQuestion' && !agg.pendingQuestion) {
+      let parsed = null;
+      if (typeof item.args === 'string') {
+        try { parsed = JSON.parse(item.args); } catch {}
+      } else if (item.args && typeof item.args === 'object') {
+        parsed = item.args;
+      }
+      if (parsed && Array.isArray(parsed.questions) && parsed.questions.length) {
+        agg.pendingQuestion = { call_id: callId, ts: ev.ts, questions: parsed.questions };
+      }
+    }
   } else if (kind === 'tool.completed' || kind === 'tool.failed') {
+    if (ev.ts) agg.lastActivityTs = ev.ts;
     const failed = kind === 'tool.failed' || d.ok === false;
+    if (d.call_id) {
+      agg.activeTools.delete(d.call_id);
+      if (agg.pendingQuestion && agg.pendingQuestion.call_id === d.call_id) {
+        agg.pendingQuestion = null;
+      }
+    } else {
+      agg.activeTools.clear();
+    }
     const existing = d.call_id ? agg.toolByCallId.get(d.call_id) : null;
     if (existing) {
       existing.status = failed ? 'failed' : 'ok';
@@ -128,6 +205,34 @@ function ingestOne(agg, ev) {
       agg.tools.push(item);
     }
     if (failed) pushError(agg, ev);
+  } else if (kind === 'agent.question') {
+    agg.inTurn = true;
+    const qEntry = {
+      call_id: d.call_id || `q-${ev.seq}`,
+      ts: ev.ts,
+      questions: Array.isArray(d.questions) ? d.questions : [],
+      answer: null,
+    };
+    agg.pendingQuestion = qEntry;
+    const curTurn = agg.turns[agg.turns.length - 1];
+    if (curTurn) curTurn.questions.push(qEntry);
+  } else if (kind === 'agent.question_answered') {
+    const cid = d.call_id || null;
+    if (!cid || (agg.pendingQuestion && agg.pendingQuestion.call_id === cid)) {
+      agg.pendingQuestion = null;
+    }
+    for (let i = agg.turns.length - 1; i >= 0; i--) {
+      const hit = agg.turns[i].questions?.find((q) => !cid || q.call_id === cid);
+      if (hit) { hit.answer = d.answer ?? ''; break; }
+    }
+  } else if (kind === 'agent.disconnected') {
+    agg.inTurn = false;
+    agg.activeTools.clear();
+    agg.pendingQuestion = null;
+  } else if (kind === 'agent.status') {
+    if (d.status === 'idle' && agg.activeTools.size === 0 && !agg.pendingQuestion) {
+      agg.inTurn = false;
+    }
   } else if (kind === 'message.sent' || kind === 'message.received') {
     const item = {
       key: `msg-${ev.seq || ev.event_id}`,
@@ -250,6 +355,22 @@ function refreshCounts(agg) {
   agg.counts.Subagents = agg.subagents.length;
   agg.counts.Tasks = agg.tasks.length;
   agg.counts.Raw = agg.events.length;
+
+  if (agg.pendingQuestion) {
+    agg.liveActivity = 'waiting_input';
+    agg.currentTool = 'AskUserQuestion';
+  } else if (agg.activeTools.size > 0) {
+    agg.liveActivity = 'tool';
+    let last = null;
+    for (const v of agg.activeTools.values()) last = v;
+    agg.currentTool = last;
+  } else if (agg.inTurn && (Date.now() - agg.lastActivityTs) < THINKING_STALE_MS) {
+    agg.liveActivity = 'thinking';
+    agg.currentTool = null;
+  } else {
+    agg.liveActivity = 'idle';
+    agg.currentTool = null;
+  }
 }
 
 // ── Store ──────────────────────────────────────────────────────────────
@@ -267,11 +388,17 @@ class Store {
       health: null,
       lastPollAt: 0,
       uptimeAtPoll: 0,
+      refreshMs: (() => {
+        const raw = localStorage.getItem('cm-refresh-ms');
+        if (raw === null) return 3000;
+        const n = Number(raw);
+        return Number.isFinite(n) && n >= 0 ? n : 3000;
+      })(),
       selectedAgentId: null,
       selectedLaunchId: null,
       activeTab: 'Timeline',
       search: '',
-      filters: { online: false, errors: false, subagents: false, active: false },
+      filters: { online: false, waiting: false, errors: false, subagents: false, active: false },
       collapsedGroups: new Set(),
       aggregator: createAggregator(),
     };
@@ -303,6 +430,14 @@ class Store {
     if (this.state.connected === ok) return;
     this.state.connected = ok;
     this.emit('connection', ok);
+  }
+
+  setRefreshMs(ms) {
+    const val = Number.isFinite(Number(ms)) && Number(ms) >= 0 ? Number(ms) : 3000;
+    if (this.state.refreshMs === val) return;
+    this.state.refreshMs = val;
+    localStorage.setItem('cm-refresh-ms', String(val));
+    this.emit('refresh', val);
   }
 
   setSseState(s) {

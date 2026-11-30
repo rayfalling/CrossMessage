@@ -362,6 +362,13 @@ def _handle_pretooluse(data: Mapping[str, Any]) -> None:
         "call_id": data.get("tool_use_id"),
         "args": json.dumps(tool_input, ensure_ascii=False)[:16384] if tool_input else None,
     })
+    if tool_name == "AskUserQuestion" and isinstance(tool_input, Mapping):
+        questions = tool_input.get("questions")
+        if isinstance(questions, list) and questions:
+            _send_telemetry("agent.question", {
+                "call_id": data.get("tool_use_id"),
+                "questions": questions,
+            })
 
 
 def _handle_posttooluse(data: Mapping[str, Any]) -> None:
@@ -379,6 +386,11 @@ def _handle_posttooluse(data: Mapping[str, Any]) -> None:
         "ok": not data.get("tool_error"),
         "result": str(result_str)[:16384] if result_str else None,
     })
+    if tool_name == "AskUserQuestion":
+        _send_telemetry("agent.question_answered", {
+            "call_id": data.get("tool_use_id"),
+            "answer": str(result_str)[:16384] if result_str else "",
+        })
 
 
 def _handle_posttoolusefailure(data: Mapping[str, Any]) -> None:

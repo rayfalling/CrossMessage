@@ -394,3 +394,120 @@ async fn direct_message_emits_sent_and_received_events() {
     );
 }
 
+#[tokio::test]
+async fn activity_tracks_running_tool_and_ask_user_question() {
+    let hub = TestHub::start().await;
+    let (agent, _) = common::connect(&hub, "remote", "claude-code", "worker", &["json"])
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    // 1. turn.started -> activity = thinking
+    client
+        .post(hub.url("/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({
+            "agent_id": agent.id,
+            "events": [{"kind": "turn.started", "data": {"turn": 1, "prompt": "deploy"}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let snap: serde_json::Value = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = snap["agents"].as_array().unwrap().iter().find(|x| x["id"] == agent.id.to_string()).unwrap();
+    assert_eq!(a["activity"], "thinking");
+
+    // 2. tool.started (Bash) -> activity = tool, current_tool = Bash
+    client
+        .post(hub.url("/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({
+            "agent_id": agent.id,
+            "events": [{"kind": "tool.started", "data": {"tool": "Bash", "call_id": "t1"}}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let snap: serde_json::Value = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = snap["agents"].as_array().unwrap().iter().find(|x| x["id"] == agent.id.to_string()).unwrap();
+    assert_eq!(a["activity"], "tool");
+    assert_eq!(a["current_tool"], "Bash");
+
+    // 3. agent.question (AskUserQuestion) -> activity = waiting_input + pending_question
+    client
+        .post(hub.url("/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({
+            "agent_id": agent.id,
+            "events": [
+                {"kind": "tool.completed", "data": {"tool": "Bash", "call_id": "t1", "ok": true}},
+                {"kind": "agent.question", "data": {
+                    "call_id": "q1",
+                    "questions": [{
+                        "header": "Target",
+                        "question": "Which env?",
+                        "options": [{"label": "Staging", "description": "Safe"}, {"label": "Prod", "description": "Live"}]
+                    }]
+                }}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let snap: serde_json::Value = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = snap["agents"].as_array().unwrap().iter().find(|x| x["id"] == agent.id.to_string()).unwrap();
+    assert_eq!(a["activity"], "waiting_input");
+    assert_eq!(a["pending_question"]["questions"][0]["question"], "Which env?");
+
+    // 4. agent.question_answered + turn.completed -> activity = idle, pending_question = null
+    client
+        .post(hub.url("/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({
+            "agent_id": agent.id,
+            "events": [
+                {"kind": "agent.question_answered", "data": {"call_id": "q1", "answer": "Staging"}},
+                {"kind": "turn.completed", "data": {"turn": 1, "stop_reason": "end_turn"}}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    let snap: serde_json::Value = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let a = snap["agents"].as_array().unwrap().iter().find(|x| x["id"] == agent.id.to_string()).unwrap();
+    assert_eq!(a["activity"], "idle");
+    assert!(a["pending_question"].is_null());
+}
+

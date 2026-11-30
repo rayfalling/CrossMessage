@@ -4,6 +4,7 @@ import { store } from '../store.js';
 
 const FILTER_DEFS = [
   ['online', 'filterOnline'],
+  ['waiting', 'filterWaiting'],
   ['errors', 'filterErrors'],
   ['subagents', 'filterSubagents'],
   ['active', 'filterActive'],
@@ -73,6 +74,7 @@ export function mountSidebar(root) {
     const now = Date.now();
     return agents.filter((a) => {
       if (f.online && !a.online && a.status === 'offline') return false;
+      if (f.waiting && a.activity !== 'waiting_input' && !a.pending_question) return false;
       if (f.errors && !(a.error_count > 0)) return false;
       if (f.subagents && !a.has_subagents) return false;
       if (f.active) {
@@ -93,6 +95,9 @@ export function mountSidebar(root) {
     const status = h('span', { class: 'agent-status' });
     const role = h('span');
     const launch = h('span', { class: 'launch-state' });
+    const qBadge = h('span', { class: 'question-badge hidden' });
+    const bgBadge = h('span', { class: 'task-badge hidden' });
+    const monBadge = h('span', { class: 'mon-badge hidden' });
     const err = h('span', { class: 'err-badge hidden' });
     const sub = h('span', { class: 'sub-badge hidden' });
     const evCount = h('span', { class: 'ev-count' });
@@ -100,26 +105,78 @@ export function mountSidebar(root) {
       'div',
       { class: 'agent-card' },
       h('div', { class: 'agent-row1' }, dot, name, status),
-      h('div', { class: 'agent-row2' }, role, launch, err, sub, evCount),
+      h('div', { class: 'agent-row2' }, role, launch, qBadge, bgBadge, monBadge, err, sub, evCount),
     );
-    el._refs = { dot, name, status, role, launch, err, sub, evCount };
+    el._refs = { dot, name, status, role, launch, qBadge, bgBadge, monBadge, err, sub, evCount };
     return el;
   }
 
   function patchAgentCard(el, { agent, launch }) {
     const r = el._refs;
-    const st = agent.status || (agent.online ? 'idle' : 'offline');
-    const dotCls = st === 'busy' ? 'busy' : st === 'idle' ? 'online' : 'offline';
-    const sel = store.state.selectedAgentId === agent.id;
+    const isSel = store.state.selectedAgentId === agent.id;
+    const online = Boolean(agent.online || (agent.status && agent.status !== 'offline'));
+    const activity = !online
+      ? 'offline'
+      : isSel && store.state.aggregator.liveActivity !== 'idle'
+        ? store.state.aggregator.liveActivity
+        : agent.activity || (agent.status === 'busy' ? 'thinking' : 'idle');
+    const curTool = isSel && store.state.aggregator.currentTool
+      ? store.state.aggregator.currentTool
+      : agent.current_tool;
+    const hasQuestion = online && (activity === 'waiting_input' || Boolean(agent.pending_question));
+
+    let dotCls = 'offline';
+    let stCls = 'offline';
+    let stLabel = 'offline';
+    if (online) {
+      if (hasQuestion) {
+        dotCls = 'waiting';
+        stCls = 'waiting';
+        stLabel = `? ${t('waitingInput')}`;
+      } else if (activity === 'tool') {
+        dotCls = 'busy';
+        stCls = 'busy';
+        stLabel = curTool ? `running · ${curTool}` : t('runningLabel');
+      } else if (activity === 'thinking' || agent.status === 'busy') {
+        dotCls = 'busy';
+        stCls = 'busy';
+        stLabel = t('runningLabel');
+      } else {
+        dotCls = 'online';
+        stCls = 'idle';
+        stLabel = 'idle';
+      }
+    }
+
     el.dataset.agentId = agent.id;
     el.dataset.launchId = launch ? launch.launch_id : '';
-    setClass(el, sel ? 'agent-card selected' : 'agent-card');
+    setClass(el, isSel ? (hasQuestion ? 'agent-card selected waiting' : 'agent-card selected') : (hasQuestion ? 'agent-card waiting' : 'agent-card'));
     setClass(r.dot, `status-dot ${dotCls}`);
     setText(r.name, agent.name);
-    setClass(r.status, `agent-status ${st}`);
-    setText(r.status, st);
+    setClass(r.status, `agent-status ${stCls}`);
+    setText(r.status, stLabel);
     setText(r.role, agent.role || 'member');
     setText(r.launch, launch ? `· ${launch.state}` : '');
+    if (hasQuestion) {
+      r.qBadge.classList.remove('hidden');
+      setText(r.qBadge, '❓ AskUserQuestion');
+    } else {
+      r.qBadge.classList.add('hidden');
+    }
+    const bgCount = online ? (agent.active_tasks || 0) : 0;
+    const monCount = online ? (agent.active_monitors || 0) : 0;
+    if (bgCount > 0) {
+      r.bgBadge.classList.remove('hidden');
+      setText(r.bgBadge, `⚙${bgCount} bg`);
+    } else {
+      r.bgBadge.classList.add('hidden');
+    }
+    if (monCount > 0) {
+      r.monBadge.classList.remove('hidden');
+      setText(r.monBadge, `◉${monCount} mon`);
+    } else {
+      r.monBadge.classList.add('hidden');
+    }
     if (agent.error_count > 0) {
       r.err.classList.remove('hidden');
       setText(r.err, `✕${agent.error_count}`);
@@ -247,15 +304,22 @@ export function mountSidebar(root) {
             if (hCollapsed) return;
 
             if (g.kind === 'harness') {
+              // Deterministic stable sort: online first, then alphabetical by name, then id.
+              // Never sort online agents by last_seen so heartbeats don't shuffle the list.
               const sorted = [...g.items].sort((x, y) => {
                 const xo = x.agent.online ? 0 : 1;
                 const yo = y.agent.online ? 0 : 1;
                 if (xo !== yo) return xo - yo;
-                return (y.agent.last_seen || 0) - (x.agent.last_seen || 0);
+                const byName = String(x.agent.name || '').localeCompare(String(y.agent.name || ''));
+                if (byName !== 0) return byName;
+                return String(x.agent.id).localeCompare(String(y.agent.id));
               });
               reconcileKeyed(hEl._refs.body, sorted, (x) => x.agent.id, createAgentCard, patchAgentCard);
             } else {
-              reconcileKeyed(hEl._refs.body, g.items, (l) => l.launch_id, createUnboundCard, (uEl, l) => {
+              const sortedUnbound = [...g.items].sort((a, b) =>
+                String(a.launch_id).localeCompare(String(b.launch_id)),
+              );
+              reconcileKeyed(hEl._refs.body, sortedUnbound, (l) => l.launch_id, createUnboundCard, (uEl, l) => {
                 setText(uEl._refs.name, l.name || l.harness);
                 setText(uEl._refs.st, l.state);
                 setText(uEl._refs.cwd, l.cwd || '');
@@ -268,13 +332,21 @@ export function mountSidebar(root) {
   }
 
   render();
+  let lastLiveSig = '';
   const u1 = store.subscribe('snapshot', render);
   const u2 = store.subscribe('selection', render);
   const u3 = store.subscribe('filter', render);
-  const u4 = onLangChange(() => {
+  const u4 = store.subscribe('events', ({ agg }) => {
+    const sig = `${agg.liveActivity}:${agg.currentTool || ''}:${agg.pendingQuestion?.call_id || ''}`;
+    if (sig !== lastLiveSig) {
+      lastLiveSig = sig;
+      render();
+    }
+  });
+  const u5 = onLangChange(() => {
     searchInput.placeholder = t('searchPlaceholder');
     render();
   });
 
-  return () => { u1(); u2(); u3(); u4(); };
+  return () => { u1(); u2(); u3(); u4(); u5(); };
 }

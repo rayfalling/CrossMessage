@@ -10,6 +10,14 @@ const THEMES = [
   ['dracula', 'Dracula'],
 ];
 
+const REFRESH_OPTIONS = [
+  [3000, '3s'],
+  [5000, '5s'],
+  [10000, '10s'],
+  [30000, '30s'],
+  [0, null], // manual
+];
+
 export function mountTopbar(root, { onRefresh, onOpenPalette, onLogout }) {
   const savedTheme = localStorage.getItem('cm-theme') || 'gruvbox-dark';
   document.documentElement.setAttribute('data-theme', savedTheme);
@@ -19,6 +27,20 @@ export function mountTopbar(root, { onRefresh, onOpenPalette, onLogout }) {
   const liveBox = h('div', { class: 'live' }, liveDot, h('span', { text: 'live · ' }), liveAge);
 
   const btnRefresh = h('button', { class: 'btn', text: t('refresh'), onClick: () => onRefresh() });
+  const manualOpt = h('option', { value: '0', text: t('refreshManual') });
+  const refreshSelect = h(
+    'select',
+    {
+      class: 'btn',
+      title: t('refreshTitle'),
+      style: { padding: '4px 8px', cursor: 'pointer' },
+      onChange: () => store.setRefreshMs(Number(refreshSelect.value)),
+    },
+    ...REFRESH_OPTIONS.map(([ms, label]) =>
+      ms === 0 ? manualOpt : h('option', { value: String(ms), text: label }),
+    ),
+  );
+  refreshSelect.value = String(store.state.refreshMs);
   const btnAudit = h('button', {
     class: 'btn',
     text: t('auditExport'),
@@ -67,6 +89,7 @@ export function mountTopbar(root, { onRefresh, onOpenPalette, onLogout }) {
     liveBox,
     h('div', { class: 'spacer' }),
     btnRefresh,
+    refreshSelect,
     btnAudit,
     langToggle,
     themeSelect,
@@ -80,10 +103,12 @@ export function mountTopbar(root, { onRefresh, onOpenPalette, onLogout }) {
       btnToken.classList.add('hidden');
       btnAudit.classList.add('hidden');
       btnRefresh.classList.add('hidden');
+      refreshSelect.classList.add('hidden');
     } else {
       btnToken.classList.remove('hidden');
       btnAudit.classList.remove('hidden');
       btnRefresh.classList.remove('hidden');
+      refreshSelect.classList.remove('hidden');
       const tail = tok.length >= 4 ? tok.slice(-4) : tok;
       setText(btnToken, `${t('tokenPrefix')}····${tail}`);
     }
@@ -103,6 +128,8 @@ export function mountTopbar(root, { onRefresh, onOpenPalette, onLogout }) {
 
   function updateLabels() {
     setText(btnRefresh, t('refresh'));
+    setText(manualOpt, t('refreshManual'));
+    refreshSelect.title = t('refreshTitle');
     setText(btnAudit, t('auditExport'));
     btnAudit.title = t('auditTitle');
     btnToken.title = t('tokenForget');
@@ -118,10 +145,11 @@ export function mountTopbar(root, { onRefresh, onOpenPalette, onLogout }) {
   const u1 = store.subscribe('auth', updateTokenLabel);
   const u2 = store.subscribe('connection', updateLive);
   const u3 = store.subscribe('poll', updateLive);
-  const u4 = onLangChange(updateLabels);
+  const u4 = store.subscribe('refresh', (ms) => { refreshSelect.value = String(ms); });
+  const u5 = onLangChange(updateLabels);
 
   return () => {
     clearInterval(timer);
-    u1(); u2(); u3(); u4();
+    u1(); u2(); u3(); u4(); u5();
   };
 }

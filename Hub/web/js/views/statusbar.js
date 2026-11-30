@@ -2,7 +2,7 @@ import { h, setText, setClass, fmtUptime, fmtNum } from '../dom.js';
 import { t, onLangChange } from '../i18n.js';
 import { store } from '../store.js';
 
-export function mountStatusBar(root, { refreshMs }) {
+export function mountStatusBar(root) {
   const connEl = h('span', { class: 'online' });
   const sseEl = h('span');
   const agentsEl = h('span');
@@ -40,11 +40,12 @@ export function mountStatusBar(root, { refreshMs }) {
     setText(launchesEl, t('launchesCount', { n: st.launches.length }));
     setText(eventsEl, t('eventsCount', { n: fmtNum(st.totalEvents) }));
 
+    const refLabel = st.refreshMs > 0 ? `${st.refreshMs / 1000}s` : t('refreshManual');
     if (st.health) {
       const liveUp = st.uptimeAtPoll + Math.max(0, Date.now() - st.lastPollAt);
-      setText(hubEl, `hub v${st.health.version} · ${fmtUptime(liveUp)} · ${refreshMs / 1000}s`);
+      setText(hubEl, `hub v${st.health.version} · ${fmtUptime(liveUp)} · ${refLabel}`);
     } else {
-      setText(hubEl, `refresh ${refreshMs / 1000}s`);
+      setText(hubEl, `refresh ${refLabel}`);
     }
 
     const now = new Date();
@@ -57,10 +58,11 @@ export function mountStatusBar(root, { refreshMs }) {
   const u2 = store.subscribe('connection', render);
   const u3 = store.subscribe('sse', render);
   const u4 = store.subscribe('poll', render);
-  const u5 = onLangChange(render);
+  const u5 = store.subscribe('refresh', render);
+  const u6 = onLangChange(render);
 
   return () => {
     clearInterval(timer);
-    u1(); u2(); u3(); u4(); u5();
+    u1(); u2(); u3(); u4(); u5(); u6();
   };
 }

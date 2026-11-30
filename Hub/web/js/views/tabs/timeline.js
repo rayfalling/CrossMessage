@@ -21,7 +21,14 @@ function eventSummary(ev) {
     case 'agent.disconnected': return { text: d.address || '', tone: '' };
     case 'agent.status': return { text: `status=${d.status || ''}`, tone: '' };
     case 'agent.renamed': return { text: `${d.previous_address || d.old_name || ''} → ${d.address || d.new_name || ''}`, tone: '' };
+    case 'agent.question': {
+      const qs = Array.isArray(d.questions) ? d.questions : [];
+      const first = qs[0]?.question || '';
+      return { text: `❓ ${first.slice(0, 110)}`, tone: '' };
+    }
+    case 'agent.question_answered': return { text: `✓ ${String(d.answer || '').replace(/\s+/g, ' ').slice(0, 110)}`, tone: 'ok' };
     case 'turn.started': return { text: String(d.prompt || '').replace(/\s+/g, ' ').slice(0, 120), tone: '' };
+    case 'turn.message': return { text: String(d.text || '').replace(/\s+/g, ' ').slice(0, 120), tone: '' };
     case 'turn.completed': return { text: `${d.stop_reason || 'done'} · ${fmtDuration(d.duration_ms)}`, tone: 'ok' };
     case 'tool.started': {
       const a = typeof d.args === 'string' ? d.args : JSON.stringify(d.args ?? '');

@@ -10,6 +10,8 @@ export function mountAgentHead(root, { onRefresh }) {
   const addrEl = h('span', { class: 'addr' });
   const roleBadge = h('span', { class: 'badge' });
   const statusBadge = h('span', { class: 'badge' });
+  const bgBadge = h('span', { class: 'badge task-pill hidden' });
+  const monBadge = h('span', { class: 'badge mon-pill hidden' });
   const ptyBadge = h('span', { class: 'badge pty hidden', text: 'pty ✓' });
 
   const cwdVal = h('span');
@@ -57,7 +59,7 @@ export function mountAgentHead(root, { onRefresh }) {
   const detailBox = h(
     'div',
     { class: 'hidden' },
-    h('div', { class: 'title-row' }, nameEl, addrEl, roleBadge, statusBadge, ptyBadge),
+    h('div', { class: 'title-row' }, nameEl, addrEl, roleBadge, statusBadge, bgBadge, monBadge, ptyBadge),
     h('div', { class: 'meta-row' }, cwdWrap, launchWrap, roomsWrap),
     h('div', { id: 'agent-actions' }, btnStop, btnWake, btnClear),
   );
@@ -76,13 +78,46 @@ export function mountAgentHead(root, { onRefresh }) {
     emptyMsg.classList.add('hidden');
     detailBox.classList.remove('hidden');
 
-    const st = agent.status || (agent.online ? 'idle' : 'offline');
+    const online = Boolean(agent.online || (agent.status && agent.status !== 'offline'));
+    const agg = store.state.aggregator;
+    const activity = !online
+      ? 'offline'
+      : agg.liveActivity !== 'idle'
+        ? agg.liveActivity
+        : agent.activity || (agent.status === 'busy' ? 'thinking' : 'idle');
+    const curTool = agg.currentTool || agent.current_tool;
+
+    let stText = 'offline';
+    let stCls = 'badge offline';
+    if (online) {
+      if (activity === 'waiting_input' || agent.pending_question || agg.pendingQuestion) {
+        stText = `❓ ${t('waitingInput')}`;
+        stCls = 'badge waiting';
+      } else if (activity === 'tool') {
+        stText = curTool ? `running · ${curTool}` : t('runningLabel');
+        stCls = 'badge busy';
+      } else if (activity === 'thinking' || agent.status === 'busy') {
+        stText = t('runningLabel');
+        stCls = 'badge busy';
+      } else {
+        stText = 'idle';
+        stCls = 'badge online';
+      }
+    }
+
     setText(nameEl, agent.name);
     setText(addrEl, `${agent.machine} / ${agent.harness}`);
     setText(roleBadge, agent.role || 'member');
     setClass(roleBadge, `badge role-${agent.role || 'member'}`);
-    setText(statusBadge, st);
-    setClass(statusBadge, `badge ${st === 'idle' ? 'online' : st}`);
+    setText(statusBadge, stText);
+    setClass(statusBadge, stCls);
+
+    const bgCount = online ? (agent.active_tasks || 0) : 0;
+    const monCount = online ? (agent.active_monitors || 0) : 0;
+    bgBadge.classList.toggle('hidden', bgCount <= 0);
+    if (bgCount > 0) setText(bgBadge, `⚙ ${bgCount} bg`);
+    monBadge.classList.toggle('hidden', monCount <= 0);
+    if (monCount > 0) setText(monBadge, `◉ ${monCount} monitor`);
 
     const hasPty = launch && launch.state === 'running';
     ptyBadge.classList.toggle('hidden', !hasPty);
@@ -110,7 +145,8 @@ export function mountAgentHead(root, { onRefresh }) {
   render();
   const u1 = store.subscribe('selection', render);
   const u2 = store.subscribe('snapshot', render);
-  const u3 = onLangChange(render);
+  const u3 = store.subscribe('events', render);
+  const u4 = onLangChange(render);
 
-  return () => { u1(); u2(); u3(); };
+  return () => { u1(); u2(); u3(); u4(); };
 }

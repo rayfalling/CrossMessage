@@ -37,6 +37,7 @@ fn embedded_asset(path: &str) -> Option<(&'static str, &'static str)> {
         "js/views/agent-head.js" => ("application/javascript; charset=utf-8", include_str!("../../web/js/views/agent-head.js")),
         "js/views/inspector.js" => ("application/javascript; charset=utf-8", include_str!("../../web/js/views/inspector.js")),
         "js/views/input-panel.js" => ("application/javascript; charset=utf-8", include_str!("../../web/js/views/input-panel.js")),
+        "js/views/question-banner.js" => ("application/javascript; charset=utf-8", include_str!("../../web/js/views/question-banner.js")),
         "js/views/statusbar.js" => ("application/javascript; charset=utf-8", include_str!("../../web/js/views/statusbar.js")),
         "js/views/command-palette.js" => ("application/javascript; charset=utf-8", include_str!("../../web/js/views/command-palette.js")),
         "js/views/tabs/registry.js" => ("application/javascript; charset=utf-8", include_str!("../../web/js/views/tabs/registry.js")),
@@ -147,6 +148,11 @@ pub async fn ui_snapshot(
             "has_subagents": stats.has_subagents,
             "last_event_at": stats.last_event_at,
             "last_seq": stats.last_seq,
+            "activity": if online.is_some() { stats.activity.as_str() } else { "offline" },
+            "current_tool": if online.is_some() { stats.current_tool } else { None },
+            "pending_question": if online.is_some() { stats.pending_question } else { None },
+            "active_tasks": if online.is_some() { stats.active_tasks } else { 0 },
+            "active_monitors": if online.is_some() { stats.active_monitors } else { 0 },
         }));
     }
 
@@ -177,8 +183,27 @@ pub async fn ui_snapshot(
             "has_subagents": stats.has_subagents,
             "last_event_at": stats.last_event_at,
             "last_seq": stats.last_seq,
+            "activity": stats.activity,
+            "current_tool": stats.current_tool,
+            "pending_question": stats.pending_question,
+            "active_tasks": stats.active_tasks,
+            "active_monitors": stats.active_monitors,
         }));
     }
+
+    // Deterministic sort so snapshot order is stable across polls (no HashMap jitter).
+    agents.sort_by(|a, b| {
+        let key = |v: &serde_json::Value| {
+            (
+                v["machine"].as_str().unwrap_or("").to_string(),
+                v["harness"].as_str().unwrap_or("").to_string(),
+                !v["online"].as_bool().unwrap_or(false),
+                v["name"].as_str().unwrap_or("").to_string(),
+                v["id"].as_str().unwrap_or("").to_string(),
+            )
+        };
+        key(a).cmp(&key(b))
+    });
 
     // Sanitize launches: never expose token_hash, session_secret, or raw session.
     let launches: Vec<_> = state
@@ -288,6 +313,8 @@ pub struct TelemetryBatch {
 
 #[derive(Deserialize)]
 pub struct TelemetryEvent {
+    #[serde(default)]
+    pub event_id: Option<Uuid>,
     pub kind: String,
     #[serde(default)]
     pub source: String,
@@ -355,10 +382,20 @@ pub async fn ingest_telemetry(
         } else {
             ev.source
         };
-        state
+        if state
             .events
-            .push_with_ts(agent_id, &ev.kind, &source, ev.ts.unwrap_or(now), ev.data);
-        accepted += 1;
+            .push_with_id(
+                agent_id,
+                ev.event_id,
+                &ev.kind,
+                &source,
+                ev.ts.unwrap_or(now),
+                ev.data,
+            )
+            .is_some()
+        {
+            accepted += 1;
+        }
     }
 
     (
