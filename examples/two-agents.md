@@ -5,7 +5,8 @@
 > authentication to `shared` / `credential` trust policies with member/leader
 > roles, binds addresses to sessions, replaces the remote host with `cm-proxy`,
 > and adds the local `cmctl` operator CLI. It remains useful for a `shared`
-> deployment; use `protocol/v2.md` for the revised flow.
+> deployment; use `protocol/v2.md` for the revised flow. The revised model was
+> validated across two machines on 2026-11-30.
 
 This walkthrough connects **Claude Code on Windows** (machine A) to **DeepSeek Harness on macOS or Linux** (machine B) through one Hub, then exchanges direct messages in both directions, a room message, and a file.
 

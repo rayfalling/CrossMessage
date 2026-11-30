@@ -6,9 +6,9 @@ Rust 2024 / Tokio / axum implementation of the hub described in
 
 Status: the Hub implements the **2026-11-30 trust-model revision**: two trust
 policies (`shared` / `credential`), member/leader roles, session-bound identity,
-`cm-proxy`, and the loopback operator endpoints. Unit and single-machine
-integration tests pass; two-machine validation is pending. Legacy `Agent/host`
-registration is rejected.
+`cm-proxy`, and the loopback operator endpoints. Unit, single-machine
+integration, and two-machine validation pass (2026-11-30). `Agent/host` is
+removed; its registration is rejected.
 
 One TCP port serves the WebSocket control plane (`/ws`), the proxy control
 channel (`/ws/proxy`), file upload/download, `/health`, `/api/agents`,
@@ -42,7 +42,7 @@ curl http://127.0.0.1:8787/health
 `CM_HUB_TOKEN`, before exposing the listener. Precedence is CLI > environment >
 TOML > defaults.
 
-## Configuration (v2 revision target)
+## Configuration (v2 revision)
 
 | Section | Keys |
 | ------- | ---- |
@@ -64,7 +64,7 @@ Runtime state in `data_dir`: `hub.redb`, `files/<sha256>`, `logs/rooms/<room>-<h
 operator secret) and `launches.json` (persisted proxy launches); both are
 restricted to the current user. A retention sweep runs every 60 seconds.
 
-## HTTP and WebSocket surface (v2 revision target)
+## HTTP and WebSocket surface (v2 revision)
 
 | Path | Auth | Purpose |
 | ---- | ---- | ------- |

@@ -2,7 +2,7 @@
 
 Adapters connect a host agent (Claude Code, DeepSeek Harness, or another CLI) to a CrossMessage Hub and expose the bus as tools plus, where the host supports it, push or hook-driven delivery.
 
-Status: both v1 adapters are **implemented and validated** (2026-11-29: Claude Code on Windows and Linux through a reverse SSH tunnel; DSH desktop on Windows against Claude Code on Linux). The **v2 trust-model revision (2026-11-30)** is **implemented**: trust policies, member/leader roles, session-bound identity, child-session downgrade, and `cm-proxy`/`cmctl`. Both adapters pass their unit and single-machine integration suites; two-machine validation of the revision is pending. Normative design: [`../protocol/v2.md`](../protocol/v2.md).
+Status: both v1 adapters are **implemented and validated** (2026-11-29: Claude Code on Windows and Linux through a reverse SSH tunnel; DSH desktop on Windows against Claude Code on Linux). The **v2 trust-model revision (2026-11-30)** is **implemented and validated**: trust policies, member/leader roles, session-bound identity, child-session downgrade, and `cm-proxy`/`cmctl`. Both adapters pass their unit and integration suites, and two-machine validation of the revision passed on 2026-11-30. Normative design: [`../protocol/v2.md`](../protocol/v2.md).
 
 | Directory | Host | Implementation | Build | Inbox |
 |-----------|------|----------------|-------|-------|
@@ -11,7 +11,7 @@ Status: both v1 adapters are **implemented and validated** (2026-11-29: Claude C
 
 Each directory has its own README: [claude/README.md](claude/README.md), [dsh/README.md](dsh/README.md). Those files are authoritative for tool parameters and host-specific config fields; this page covers what the adapters share.
 
-## Common contract (v2 revision target)
+## Common contract (v2 revision)
 
 Both adapters:
 
@@ -64,7 +64,7 @@ The Hub binds the address to a stable UUIDv7 and a session: the session-id hash 
 
 A direct target by address resolves only to **online** agents. `id:<uuid>` works while offline (stored and replayed); `name:<short>` resolves through lookup and requires one match (`ambiguous_name` otherwise).
 
-## Environment (v2 revision target)
+## Environment (v2 revision)
 
 Both adapters read the same variables:
 

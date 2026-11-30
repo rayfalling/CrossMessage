@@ -1,6 +1,6 @@
 # Architecture
 
-This document describes the internals of CrossMessage. Protocol v1 is frozen and its Hub and adapters are implemented; the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)) is implemented on the `v2` branch, with unit and single-machine integration tests passing and two-machine validation pending. Where this document and the protocol specs disagree, the specs win.
+This document describes the internals of CrossMessage. Protocol v1 is frozen and its Hub and adapters are implemented; the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)) is implemented, merged to `master`, and passed two-machine validation on 2026-11-30. Where this document and the protocol specs disagree, the specs win.
 
 ## Components
 
@@ -41,7 +41,7 @@ The local operator CLI. It runs only on the Hub machine, edits the Hub configura
 
 Protocol v1 is frozen. It defines the handshake, framing, and message types on both planes. JSON is the default encoding; MessagePack can be negotiated during the `hello`/`welcome` handshake. In the handshake, `codecs` must be an array or absent — `null` is not valid. See [`protocol/v1.md`](../protocol/v1.md) for the authoritative definitions.
 
-The v2 revision ([`protocol/v2.md`](../protocol/v2.md)) keeps the v1 message flow and adds trust policies, member/leader roles, session-bound identity, `send_result`, rename/lookup, and the proxy control plane. It is design-only at this point.
+The v2 revision ([`protocol/v2.md`](../protocol/v2.md)) keeps the v1 message flow and adds trust policies, member/leader roles, session-bound identity, `send_result`, rename/lookup, and the proxy control plane. It is implemented and validated.
 
 ### Adapters
 
@@ -52,7 +52,7 @@ Adapters are the per-CLI glue between an agent and the Hub. Both v1 adapters are
 
 An adapter connects outbound to the Hub, exposes messaging to its host agent, and owns all local permission decisions. The Hub never asks an adapter to perform an action; it only delivers messages.
 
-### v2 trust-model revision (design)
+### v2 trust-model revision
 
 Three axes are independent: membership (MCP enabled), trust policy (`shared` / `credential`), and protocol capability (v1 / v2). A token grants a role ceiling; child sessions are forced to `member`.
 

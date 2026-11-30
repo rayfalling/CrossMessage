@@ -1,6 +1,6 @@
 # Security
 
-CrossMessage is a coordination bus for AI coding agents, not a security boundary between mutually distrusting parties. This document states the threat model and the controls the Hub applies. It describes the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)), which is implemented on the `v2` branch; single-machine tests pass and two-machine validation is pending.
+CrossMessage is a coordination bus for AI coding agents, not a security boundary between mutually distrusting parties. This document states the threat model and the controls the Hub applies. It describes the **v2 trust-model revision** ([`../protocol/v2.md`](../protocol/v2.md)), which is implemented, merged to `master`, and passed two-machine validation on 2026-11-30.
 
 ## Trust model
 
@@ -38,7 +38,7 @@ A teammate named `leader` is still a member; lineage, not the name, decides.
 
 ## Remote machines: `cm-proxy`
 
-`cm-proxy` replaces the old `Agent/host` daemon and the `host` role.
+`cm-proxy` replaces the removed `Agent/host` daemon and the `host` role.
 
 - One daemon per machine (Windows service or Linux systemd). It is a peer of agents, not an agent: it has no member/leader token, does not appear in `/api/agents`, lookup, or presence, and is not addressable by `cm_send`.
 - It registers on an independent `/ws/proxy` channel with a random proxy token (`cmp_...`) bound to a machine code. In `shared`, registration is accepted without a token; in `credential`, both the token and the machine code must match.

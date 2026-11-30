@@ -2,7 +2,7 @@
 
 CrossMessage is a cross-machine messaging bus for AI coding agents. It lets a Claude Code session on a Windows desktop talk to a DeepSeek Harness process on a Linux box — or any other CLI agent that speaks the protocol — without a shared filesystem, a chat app, or a bespoke script for every pair. A small Rust Hub is the central registration and routing node: agents connect to it outbound, report their machine and agent metadata, and then exchange direct messages, join rooms, or transfer files. `cm-proxy` runs on controlled machines to create and wake sessions on request, and `cmctl` is the local operator CLI. You own the network underneath (LAN, VPN, or tunnel). CrossMessage routes messages; it does not build the VPN.
 
-Status: **protocol v1 is stable and two-machine validation is complete.** The **v2 trust-model revision (2026-11-30)** is implemented on the `v2` branch: two trust policies, session-bound identity, `cm-proxy`, and `cmctl`, replacing per-agent credentials, admin-granted authorization, and `Agent/host`. The Hub, both adapters, `cm-proxy`, and `cmctl` pass their unit/integration suites on one machine; **two-machine validation of the revision is pending**. The normative design is [`protocol/v2.md`](protocol/v2.md); v1 remains [`protocol/v1.md`](protocol/v1.md).
+Status: **protocol v1 is stable and validated.** The **v2 trust-model revision (2026-11-30)** is merged to `master`: two trust policies, session-bound identity, `cm-proxy`, and `cmctl`, replacing per-agent credentials, admin-granted authorization, and `Agent/host`. The Hub, both adapters, `cm-proxy`, and `cmctl` pass their unit/integration suites, and the revised model passed two-machine validation on 2026-11-30. The normative design is [`protocol/v2.md`](protocol/v2.md); v1 remains [`protocol/v1.md`](protocol/v1.md).
 
 ## Architecture
 
@@ -56,8 +56,7 @@ CrossMessage/
 │   ├── README.md     Shared adapter contract
 │   ├── claude/       Claude Code adapter — Python MCP server + hooks
 │   ├── dsh/          DeepSeek Harness adapter — TypeScript Cordis plugin
-│   ├── proxy/        cm-proxy — machine-level create/wake daemon
-│   └── host/         Deprecated remote-host daemon (rejected by the Hub)
+│   └── proxy/        cm-proxy — machine-level create/wake daemon
 ├── Cli/              cmctl — local operator CLI
 ├── SecureFs/         Shared helper: chmod 0600 / Windows user-only ACL
 ├── docs/             Architecture and security notes
@@ -154,7 +153,7 @@ See [`Agent/dsh/cordis.patch.example.yml`](Agent/dsh/cordis.patch.example.yml). 
 
 DSH teammate and subagent sessions are separate sessions with `parentSession`, `origin: "subagent"`, and `delegationDepth > 0` in the session header. The v2 revision uses that lineage to connect them as `member` and to deny leader-only tools at execution time; teammates share the profile token and working directory.
 
-### `cm-proxy` and `cmctl` (v2 revision target)
+### `cm-proxy` and `cmctl` (v2 revision)
 
 `cm-proxy` replaces `Agent/host`. It is one daemon per machine (Windows service or Linux systemd), registered on `/ws/proxy` with a random proxy token (`cmp_...`) bound to a machine code. In `shared`, registration is accepted without a token; in `credential`, the proxy token and machine code must match. The proxy registry is not exposed. Its responsibilities are create, wake, stop, and writing the child session's MCP configuration. It holds no member/leader token.
 
@@ -194,7 +193,7 @@ Details: [`protocol/v1.md`](protocol/v1.md) and [`protocol/v2.md`](protocol/v2.m
 - [x] Two-machine validation (Windows <-> Linux, Claude Code both ends) — 2026-11-29
 - [x] DSH-side validation (DSH desktop on Windows <-> Claude Code on Linux) — 2026-11-29
 
-### v2 — implemented, validation pending
+### v2 — complete
 
 - [x] Trust-model revision: `shared` / `credential`, member/leader roles, session-bound identity, child-session downgrade
 - [x] `cm-proxy` replaces `Agent/host`; independent proxy channel and machine-bound proxy tokens
@@ -202,7 +201,8 @@ Details: [`protocol/v1.md`](protocol/v1.md) and [`protocol/v2.md`](protocol/v2.m
 - [x] Rename/lookup, positive `send_result`, MessagePack, room auto-join retained
 - [x] Implement the revised Hub, adapters, and `cm-proxy`
 - [x] Fix the Claude adapter's MessagePack keepalive and HTTP file-plane authentication
-- [ ] Two-machine validation of the revised model
+- [x] Two-machine validation of the revised model — 2026-11-30
+  - Not yet exercised: real member-token revoke, proxy machine-code mismatch, DSH subagent role downgrade.
 
 ### Lowest priority
 

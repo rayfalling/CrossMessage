@@ -2,7 +2,7 @@
 
 CrossMessage 是一条面向 AI 编码代理的跨机器消息总线。它让 Windows 桌面上的 Claude Code 会话与 Linux 机器上的 DeepSeek Harness 进程——或任何实现了该协议的其他 CLI 代理——互通，无需共享文件系统、聊天软件，也不必为每一对组合单独写脚本。一个轻量的 Rust Hub 充当中心注册与路由节点：各代理主动向外连接 Hub，上报所在机器与代理元数据，随后收发点对点消息、加入房间或互传文件。受控机器上运行 `cm-proxy`，按请求创建和唤醒会话；`cmctl` 是本地运维 CLI。底层网络（LAN、VPN 或 tunnel）由你负责；CrossMessage 只负责路由消息，不负责搭建 VPN。
 
-状态：**protocol v1 已稳定，双机验证已完成**。**v2 信任模型修订（2026-11-30）**已在 `v2` 分支实现：两种信任策略、会话绑定身份、`cm-proxy` 与 `cmctl`，取代 per-agent 凭证、admin 二次授权与 `Agent/host`。Hub、两个 adapter、`cm-proxy` 与 `cmctl` 的单机单元/集成测试均通过；**修订版的双机验证尚未进行**。规范以 [`protocol/v2.md`](protocol/v2.md) 为准；v1 仍见 [`protocol/v1.md`](protocol/v1.md)。
+状态：**protocol v1 已稳定并完成验证**。**v2 信任模型修订（2026-11-30）**已合入 `master`：两种信任策略、会话绑定身份、`cm-proxy` 与 `cmctl`，取代 per-agent 凭证、admin 二次授权与 `Agent/host`。Hub、两个 adapter、`cm-proxy` 与 `cmctl` 的单元/集成测试均通过，修订版已于 2026-11-30 完成双机验证。规范以 [`protocol/v2.md`](protocol/v2.md) 为准；v1 仍见 [`protocol/v1.md`](protocol/v1.md)。
 
 ## 架构
 
@@ -56,8 +56,7 @@ CrossMessage/
 │   ├── README.md     各 adapter 共享契约
 │   ├── claude/       Claude Code adapter —— Python MCP server + hooks
 │   ├── dsh/          DeepSeek Harness adapter —— TypeScript Cordis plugin
-│   ├── proxy/        cm-proxy —— 机器级 create/wake 守护进程
-│   └── host/         已废弃的远端 host daemon（Hub 已拒绝）
+│   └── proxy/        cm-proxy —— 机器级 create/wake 守护进程
 ├── Cli/              cmctl —— 本地运维 CLI
 ├── SecureFs/         共享工具：chmod 0600 / Windows 仅当前用户 ACL
 ├── docs/             架构与安全说明
@@ -154,7 +153,7 @@ npm run build
 
 DSH 的 teammate / subagent 是独立 session，session header 带 `parentSession`、`origin: "subagent"`、`delegationDepth > 0`。v2 修订据此把它们按 `member` 连接，并在工具执行时拒绝 leader-only 工具；teammate 与 lead 共用 profile token 和工作目录。
 
-### `cm-proxy` 与 `cmctl`（v2 修订目标）
+### `cm-proxy` 与 `cmctl`（v2 修订）
 
 `cm-proxy` 取代 `Agent/host`。每台机器一个守护进程（Windows 服务或 Linux systemd），通过 `/ws/proxy` 注册，使用绑定机器码的随机 proxy token（`cmp_...`）。`shared` 下可无 token 注册；`credential` 下必须 proxy token + 机器码匹配。proxy 注册表不对外暴露。职责是 create、wake、stop，以及写子会话的 MCP 配置；它不持有 member/leader token。
 
@@ -194,7 +193,7 @@ create 与 wake 是 leader 操作。create 请求指定机器、harness、工作
 - [x] 双机验证（Windows <-> Linux，两端 Claude Code）—— 2026-11-29
 - [x] DSH 侧验证（Windows DSH Desktop <-> Linux Claude Code）—— 2026-11-29
 
-### v2 —— 已实现，验证待完成
+### v2 —— 已完成
 
 - [x] 信任模型修订：`shared` / `credential`、member/leader、会话绑定身份、子会话降级
 - [x] `cm-proxy` 取代 `Agent/host`；独立 proxy 通道与机器码绑定 token
@@ -202,7 +201,8 @@ create 与 wake 是 leader 操作。create 请求指定机器、harness、工作
 - [x] 保留 rename/lookup、正向 `send_result`、MessagePack、房间自动加入
 - [x] 实现修订后的 Hub、adapter 与 `cm-proxy`
 - [x] 修复 Claude adapter 的 MessagePack 心跳与 HTTP 文件面鉴权
-- [ ] 修订模型的双机验证
+- [x] 修订模型的双机验证 —— 2026-11-30
+  - 未实测：真实 member token revoke、proxy machine-code 不匹配、DSH subagent 角色降级。
 
 ### 最低优先级
 
