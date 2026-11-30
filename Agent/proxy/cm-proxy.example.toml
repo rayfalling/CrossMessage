@@ -37,8 +37,12 @@ max_log_bytes = 65536
 [[harness]]
 name = "claude-code"
 program = "/usr/local/bin/claude"
-argv = ["-p", "{prompt}"]
-resume_argv = ["--resume", "{session}", "-p", "Continue."]
+# Headless Claude Code denies MCP tool calls unless they are allowed. Running
+# as root also rejects --dangerously-skip-permissions, so grant the
+# CrossMessage tools explicitly. Without this the child registers but cannot
+# call cm_whoami/cm_send/cm_send_file.
+argv = ["-p", "{prompt}", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
+resume_argv = ["--resume", "{session}", "-p", "Continue.", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
 config_mode = "claude-mcp-config"   # claude-mcp-config | dsh-env
 default_cwd = "/srv/jobs"
 env_allow = ["PATH", "HOME", "LANG"]

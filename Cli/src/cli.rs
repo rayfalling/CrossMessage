@@ -22,7 +22,8 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub config: Option<PathBuf>,
 
-    /// Admin secret file (default: <data_dir>/admin.secret).
+    /// Admin secret file (default: <state_dir>/admin.secret, falling back to
+    /// <data_dir>/admin.secret when [server].state_dir is unset).
     #[arg(long, global = true)]
     pub admin_secret_file: Option<PathBuf>,
 

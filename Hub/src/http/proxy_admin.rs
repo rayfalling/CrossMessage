@@ -63,7 +63,8 @@ pub async fn create(
     match state.store.all_agent_records().await {
         Ok(records) => {
             for record in records {
-                if record.cwd.as_deref() == Some(request.cwd.as_str())
+                if !record.released
+                    && record.cwd.as_deref() == Some(request.cwd.as_str())
                     && record.token_role.effective() != Role::Member
                 {
                     return error_response(&HubError::WorkspaceConflict);

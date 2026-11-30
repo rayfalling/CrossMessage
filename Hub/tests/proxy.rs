@@ -299,6 +299,30 @@ async fn create_rejects_a_workspace_with_a_different_token_role() -> anyhow::Res
         .await?;
     // The leader session is still in the workspace, so this remains a conflict.
     assert_eq!(response.status(), reqwest::StatusCode::CONFLICT);
+
+    // After the leader is released it no longer owns the workspace.
+    drop(_leader);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let admin = std::fs::read_to_string(hub.dir.path().join("config").join("admin.secret"))?;
+    let released = reqwest::Client::new()
+        .post(hub.url("/_admin/release"))
+        .bearer_auth(admin.trim())
+        .json(&serde_json::json!({"target": "lin/cc/job"}))
+        .send()
+        .await?;
+    assert_eq!(released.status(), reqwest::StatusCode::OK);
+    let response = reqwest::Client::new()
+        .post(hub.url("/api/create"))
+        .bearer_auth(leader)
+        .json(&serde_json::json!({
+            "machine": "lin",
+            "harness": "claude-code",
+            "cwd": "/tmp/job",
+            "prompt": "review",
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status(), reqwest::StatusCode::ACCEPTED);
     Ok(())
 }
 

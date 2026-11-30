@@ -345,15 +345,23 @@ fn admin_client(cli: &Cli) -> Result<AdminClient> {
 fn admin_secret(cli: &Cli) -> Result<String> {
     let path = match &cli.admin_secret_file {
         Some(path) => path.clone(),
-        None => {
-            let data_dir = match &cli.config {
-                Some(config_path) => config::server_data_dir(&config::read_document(config_path)?)?,
-                None => PathBuf::from(config::DEFAULT_DATA_DIR),
-            };
-            data_dir.join("admin.secret")
-        }
+        None => default_admin_secret_path(cli.config.as_deref())?,
     };
     read_admin_secret(&path)
+}
+
+fn default_admin_secret_path(config_path: Option<&Path>) -> Result<PathBuf> {
+    let base = match config_path {
+        Some(config_path) => {
+            let doc = config::read_document(config_path)?;
+            match config::server_state_dir(&doc)? {
+                Some(state_dir) => state_dir,
+                None => config::server_data_dir(&doc)?,
+            }
+        }
+        None => PathBuf::from(config::DEFAULT_DATA_DIR),
+    };
+    Ok(base.join("admin.secret"))
 }
 
 fn read_admin_secret(path: &Path) -> Result<String> {
@@ -657,6 +665,30 @@ token = "old-token-value"
 
         std::fs::write(&path, b"line-one\nline-two\n").unwrap();
         assert!(read_admin_secret(&path).is_err());
+    }
+
+    #[test]
+    fn admin_secret_defaults_to_state_dir_then_data_dir() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state");
+        let data = dir.path().join("data");
+        let with_state = dir.path().join("with-state.toml");
+        std::fs::write(
+            &with_state,
+            format!("[server]\ndata_dir = {:?}\nstate_dir = {:?}\n", data, state),
+        )
+        .unwrap();
+        assert_eq!(
+            default_admin_secret_path(Some(&with_state)).unwrap(),
+            state.join("admin.secret")
+        );
+
+        let without_state = dir.path().join("without-state.toml");
+        std::fs::write(&without_state, format!("[server]\ndata_dir = {:?}\n", data)).unwrap();
+        assert_eq!(
+            default_admin_secret_path(Some(&without_state)).unwrap(),
+            data.join("admin.secret")
+        );
     }
 
     #[test]

@@ -55,6 +55,11 @@ systemd unit; it reconnects with exponential backoff. A `kicked`,
   `CM_SESSION_SECRET`. Nothing else is inherited.
 - `resume_argv` defines wake; `{session}` is the Hub-recorded session id.
   The proxy reuses the launch's recorded cwd, environment, and secret.
+- Headless Claude Code denies MCP tool calls unless the tools are allowlisted.
+  Running as root also rejects `--dangerously-skip-permissions`, so pass
+  `--allowedTools mcp__crossmessage__cm_whoami ...` for every tool the child
+  needs (see `cm-proxy.example.toml`). Without it the child connects and
+  registers but cannot send, fetch files, or call any other MCP tool.
 - Launch records persist in `state_dir/launches.json` (default `config` next to
   the executable, or the platform state directory when that is not writable).
   A proxy restart keeps launches resumable; the file is restricted to the

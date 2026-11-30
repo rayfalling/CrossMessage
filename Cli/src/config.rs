@@ -103,6 +103,27 @@ pub fn server_data_dir(doc: &DocumentMut) -> Result<PathBuf> {
     }
 }
 
+/// `[server].state_dir`, if configured.
+///
+/// The Hub defaults this to a directory next to its executable, which cmctl
+/// cannot derive; callers fall back to `server_data_dir` when it is absent.
+pub fn server_state_dir(doc: &DocumentMut) -> Result<Option<PathBuf>> {
+    let Some(server) = doc.get("server") else {
+        return Ok(None);
+    };
+    let server = server
+        .as_table()
+        .ok_or_else(|| anyhow!("[server] must be a table"))?;
+    match server.get("state_dir") {
+        None => Ok(None),
+        Some(item) => item
+            .as_str()
+            .map(PathBuf::from)
+            .map(Some)
+            .ok_or_else(|| anyhow!("server.state_dir must be a string")),
+    }
+}
+
 /// `[auth].trust`, if present.
 pub fn trust(doc: &DocumentMut) -> Result<Option<Trust>> {
     let Some(item) = auth_table(doc).and_then(|auth| auth.get("trust")) else {
@@ -467,6 +488,19 @@ revoked = false
             server_data_dir(&doc).unwrap(),
             PathBuf::from(DEFAULT_DATA_DIR)
         );
+    }
+
+    #[test]
+    fn reads_state_dir_or_none() {
+        let doc = parse_document(b"[server]\nstate_dir = \"/srv/hub/state\"\n").unwrap();
+        assert_eq!(
+            server_state_dir(&doc).unwrap(),
+            Some(PathBuf::from("/srv/hub/state"))
+        );
+        let doc = parse_document(b"[server]\ndata_dir = \"data\"\n").unwrap();
+        assert_eq!(server_state_dir(&doc).unwrap(), None);
+        let doc = parse_document(b"").unwrap();
+        assert_eq!(server_state_dir(&doc).unwrap(), None);
     }
 
     #[test]
