@@ -1,8 +1,4 @@
-//! In-memory agent event store with SSE broadcast.
-//!
-//! Each agent gets a ring buffer of up to `MAX_EVENTS` events. Consumers
-//! subscribe with `subscribe()` and receive a stream of JSON-serialised
-//! `AgentEvent` values via `tokio::sync::broadcast`.
+//! In-memory agent event store with SSE broadcast and redb persistence.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -17,16 +13,11 @@ use crate::util::now_ms;
 pub const MAX_EVENTS: usize = 2000;
 const BROADCAST_CAP: usize = 256;
 
-// ── Event types ───────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentEvent {
     pub event_id: Uuid,
-    /// Hub-assigned monotonic sequence per agent.
     pub seq: u64,
-    /// Milliseconds since Unix epoch (adapter observation time).
     pub ts: i64,
-    /// Hub receive time.
     pub received_at: i64,
     pub agent_id: Uuid,
     pub kind: String,
@@ -34,8 +25,6 @@ pub struct AgentEvent {
     pub source: String,
     pub data: serde_json::Value,
 }
-
-// ── Per-agent bucket ──────────────────────────────────────────────────
 
 struct Bucket {
     ring: VecDeque<AgentEvent>,
@@ -49,7 +38,7 @@ impl Bucket {
         Self { ring: VecDeque::new(), next_seq: 1, tx }
     }
 
-    fn push(&mut self, mut event: AgentEvent) -> u64 {
+    fn push(&mut self, mut event: AgentEvent) -> AgentEvent {
         let seq = self.next_seq;
         self.next_seq += 1;
         event.seq = seq;
@@ -57,27 +46,25 @@ impl Bucket {
             self.ring.pop_front();
         }
         self.ring.push_back(event.clone());
-        let _ = self.tx.send(event);
-        seq
+        let _ = self.tx.send(event.clone());
+        event
     }
 }
 
-// ── Store ─────────────────────────────────────────────────────────────
-
 pub struct EventStore {
     buckets: DashMap<Uuid, std::sync::Mutex<Bucket>>,
-}
-
-impl Default for EventStore {
-    fn default() -> Self { Self { buckets: DashMap::new() } }
+    store: Option<Arc<crate::store::Store>>,
 }
 
 impl EventStore {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self::default())
+        Arc::new(Self { buckets: DashMap::new(), store: None })
     }
 
-    /// Append an event for `agent_id`. Hub fills `seq`, `received_at`.
+    pub fn with_store(store: Arc<crate::store::Store>) -> Arc<Self> {
+        Arc::new(Self { buckets: DashMap::new(), store: Some(store) })
+    }
+
     pub fn push(
         &self,
         agent_id: Uuid,
@@ -99,19 +86,25 @@ impl EventStore {
             .buckets
             .entry(agent_id)
             .or_insert_with(|| std::sync::Mutex::new(Bucket::new()));
-        let mut bucket = binding.lock().unwrap();
-        bucket.push(event.clone());
+        let event = binding.lock().unwrap().push(event);
+
+        // Persist asynchronously; never block the caller.
+        if let Some(store) = &self.store {
+            let store = Arc::clone(store);
+            let ev = event.clone();
+            tokio::spawn(async move {
+                store.append_event(&ev).await;
+            });
+        }
         event
     }
 
-    /// Return all buffered events for `agent_id` with seq > `after`.
     pub fn since(&self, agent_id: Uuid, after: u64) -> Vec<AgentEvent> {
         let Some(entry) = self.buckets.get(&agent_id) else { return vec![] };
         let bucket = entry.lock().unwrap();
         bucket.ring.iter().filter(|e| e.seq > after).cloned().collect()
     }
 
-    /// Subscribe to live events for `agent_id`.
     pub fn subscribe(&self, agent_id: Uuid) -> broadcast::Receiver<AgentEvent> {
         let binding = self
             .buckets
@@ -120,7 +113,6 @@ impl EventStore {
         binding.lock().unwrap().tx.subscribe()
     }
 
-    /// Total buffered event count across all agents.
     pub fn total(&self) -> usize {
         self.buckets.iter().map(|e| e.lock().unwrap().ring.len()).sum()
     }

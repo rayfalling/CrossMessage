@@ -33,8 +33,10 @@ const AGENT_ROOMS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("agent_r
 const FILES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("files");
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const SEND_RESULTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("send_results");
+/// Agent telemetry events. Key: agent_id (16 bytes) + seq (8 bytes BE).
+const EVENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("events");
 
-const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 9] = [
+const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 10] = [
     AGENTS,
     INBOX,
     INBOX_BY_ID,
@@ -44,6 +46,7 @@ const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 9] = 
     FILES,
     META,
     SEND_RESULTS,
+    EVENTS,
 ];
 
 /// One-time marker for building the `agent_rooms` index from legacy cursors.
@@ -237,6 +240,13 @@ pub struct Store {
 
 fn agent_bytes(id: Uuid) -> [u8; 16] {
     *id.as_bytes()
+}
+
+fn event_key(agent_id: Uuid, seq: u64) -> Vec<u8> {
+    let mut key = Vec::with_capacity(24);
+    key.extend_from_slice(&agent_bytes(agent_id));
+    key.extend_from_slice(&seq.to_be_bytes());
+    key
 }
 
 fn inbox_key(agent: Uuid, seq: u64) -> Vec<u8> {
@@ -1694,6 +1704,105 @@ impl Store {
             Ok(Err(err)) => tracing::warn!(%err, "failed to append audit record"),
             Err(err) => tracing::warn!(%err, "audit task panicked"),
         }
+    }
+
+    /// Persist one agent event to the `events` table.
+    /// Key: agent_id (16 bytes) || seq (8 bytes BE).
+    /// Value: JSON-encoded AgentEvent.
+    pub async fn append_event(&self, event: &crate::events::AgentEvent) {
+        let key = event_key(event.agent_id, event.seq);
+        let value = match serde_json::to_vec(event) {
+            Ok(v) => v,
+            Err(err) => {
+                tracing::warn!(%err, "failed to encode agent event");
+                return;
+            }
+        };
+        let db = Arc::clone(&self.db);
+        let writes = Arc::clone(&self.writes);
+        match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            let _guard = writes.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = db.begin_write()?;
+            {
+                let mut table = tx.open_table(EVENTS).map_err(anyhow::Error::from)?;
+                table.insert(key.as_slice(), value.as_slice())?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::warn!(%err, "failed to persist agent event"),
+            Err(err) => tracing::warn!(%err, "agent event persist task panicked"),
+        }
+    }
+
+    /// Return persisted events for `agent_id` with seq > `after`, up to `limit`.
+    pub async fn events_since(
+        &self,
+        agent_id: Uuid,
+        after: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<crate::events::AgentEvent>> {
+        let db = Arc::clone(&self.db);
+        let start = event_key(agent_id, after.saturating_add(1));
+        let end = event_key(agent_id, u64::MAX);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<crate::events::AgentEvent>> {
+            let tx = db.begin_read()?;
+            let table = tx.open_table(EVENTS).map_err(anyhow::Error::from)?;
+            let mut out = Vec::new();
+            for entry in table.range(start.as_slice()..=end.as_slice())? {
+                let (_, v) = entry?;
+                if let Ok(ev) = serde_json::from_slice::<crate::events::AgentEvent>(v.value()) {
+                    out.push(ev);
+                    if out.len() >= limit {
+                        break;
+                    }
+                }
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
+    }
+
+    /// Delete persisted events for `agent_id` older than `cutoff_ms`.
+    /// Returns number of deleted entries.
+    pub async fn prune_events(&self, agent_id: Uuid, cutoff_ms: i64) -> anyhow::Result<usize> {
+        let db = Arc::clone(&self.db);
+        let writes = Arc::clone(&self.writes);
+        let start = event_key(agent_id, 0);
+        let end = event_key(agent_id, u64::MAX);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let _guard = writes.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = db.begin_write()?;
+            let mut to_delete: Vec<Vec<u8>> = Vec::new();
+            {
+                let table = tx.open_table(EVENTS).map_err(anyhow::Error::from)?;
+                for entry in table.range(start.as_slice()..=end.as_slice())? {
+                    let (k, v) = entry?;
+                    if let Ok(ev) =
+                        serde_json::from_slice::<crate::events::AgentEvent>(v.value())
+                    {
+                        if ev.ts < cutoff_ms {
+                            to_delete.push(k.value().to_vec());
+                        }
+                    }
+                }
+            }
+            let count = to_delete.len();
+            {
+                let mut table = tx.open_table(EVENTS).map_err(anyhow::Error::from)?;
+                for key in &to_delete {
+                    table.remove(key.as_slice())?;
+                }
+            }
+            tx.commit()?;
+            Ok(count)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
     }
 }
 

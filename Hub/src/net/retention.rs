@@ -46,6 +46,13 @@ pub async fn run(state: Arc<AppState>) {
                 if let Err(err) = state.store.sweep_send_results(cutoff).await {
                     tracing::warn!(%err, "send result sweep failed");
                 }
+                // Prune persisted agent events older than 7 days.
+                let event_cutoff = now.saturating_sub(7 * 24 * 60 * 60 * 1000);
+                for entry in state.registry.online_agents() {
+                    if let Err(err) = state.store.prune_events(entry.id, event_cutoff).await {
+                        tracing::warn!(agent_id = %entry.id, %err, "event prune failed");
+                    }
+                }
             }
         }
     }

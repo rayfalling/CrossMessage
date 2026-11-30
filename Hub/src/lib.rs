@@ -135,7 +135,7 @@ impl Hub {
         )));
         let state = Arc::new(AppState {
             cfg,
-            store,
+            store: Arc::clone(&store),
             registry: Arc::new(Registry::new()),
             rooms: Arc::new(Rooms::new()),
             identities,
@@ -149,7 +149,7 @@ impl Hub {
             admin_secret,
             shutdown: CancellationToken::new(),
             started_at,
-            events: crate::events::EventStore::new(),
+            events: crate::events::EventStore::with_store(Arc::clone(&store)),
         });
 
         tokio::spawn(net::heartbeat::run(state.clone()));
