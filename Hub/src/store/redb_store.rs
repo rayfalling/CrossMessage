@@ -238,6 +238,12 @@ pub struct Store {
     writes: Arc<Mutex<()>>,
 }
 
+impl Store {
+    pub fn data_root(&self) -> &std::path::Path {
+        &self.root
+    }
+}
+
 fn agent_bytes(id: Uuid) -> [u8; 16] {
     *id.as_bytes()
 }

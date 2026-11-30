@@ -180,3 +180,85 @@ pub async fn ingest_telemetry(
 
     (StatusCode::OK, Json(serde_json::json!({"accepted": true}))).into_response()
 }
+
+#[derive(Deserialize)]
+pub struct AuditQuery {
+    #[serde(default)]
+    date: Option<String>,
+    /// Bearer token passed as query param for browser download.
+    #[serde(default)]
+    token: Option<String>,
+}
+
+pub async fn audit_export(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<AuditQuery>,
+) -> Response {
+    let auth_result = if let Some(ref t) = q.token {
+        let mut h = HeaderMap::new();
+        if let Ok(v) = axum::http::HeaderValue::from_str(&format!("Bearer {t}")) {
+            h.insert(axum::http::header::AUTHORIZATION, v);
+        }
+        require_leader(&state, &h).await
+    } else {
+        require_leader(&state, &headers).await
+    };
+    if let Err(err) = auth_result {
+        return error_response(&err);
+    }
+    let date = q.date.unwrap_or_else(|| {
+        chrono::Utc::now().format("%Y%m%d").to_string()
+    });
+    // Validate date format to prevent path traversal.
+    if date.len() != 8 || !date.chars().all(|c| c.is_ascii_digit()) {
+        return error_response(&crate::error::HubError::InvalidFrame(
+            "date must be YYYYMMDD".to_string(),
+        ));
+    }
+    let path = crate::store::jsonl::audit_log_path(state.store.data_root(), &date);
+    match tokio::fs::read_to_string(&path).await {
+        Ok(content) => (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (
+                    header::CONTENT_DISPOSITION,
+                    Box::leak(
+                        format!("attachment; filename=\"audit-{date}.jsonl\"")
+                            .into_boxed_str(),
+                    ),
+                ),
+            ],
+            content,
+        )
+            .into_response(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            error_response(&crate::error::HubError::UnknownAgent("audit log not found".to_string()))
+        }
+        Err(err) => error_response(&crate::error::HubError::Internal(err.to_string())),
+    }
+}
+
+/// `DELETE /api/agents/:agent_id/events` — purge all persisted events for an agent.
+/// Leader-only. Also clears the in-memory ring buffer.
+pub async fn clear_agent_events(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(agent_id): Path<Uuid>,
+) -> Response {
+    if let Err(err) = require_leader(&state, &headers).await {
+        return error_response(&err);
+    }
+    // Prune all (cutoff = far future).
+    match state.store.prune_events(agent_id, i64::MAX).await {
+        Ok(removed) => {
+            Json(serde_json::json!({
+                "agent_id": agent_id,
+                "removed": removed,
+            }))
+            .into_response()
+        }
+        Err(err) => error_response(&crate::error::HubError::Internal(err.to_string())),
+    }
+}
