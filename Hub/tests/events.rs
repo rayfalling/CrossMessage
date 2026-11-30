@@ -1,0 +1,236 @@
+mod common;
+
+use common::{TestHub, TOKEN};
+use crossmessage_hub::events::{EventStore, MAX_EVENTS};
+use uuid::Uuid;
+
+// ── EventStore unit tests ──────────────────────────────────────────────
+
+#[test]
+fn push_assigns_monotonic_seq() {
+    let store = EventStore::new();
+    let id = Uuid::now_v7();
+    let e1 = store.push(id, "turn.started", "test", serde_json::json!({}));
+    let e2 = store.push(id, "turn.completed", "test", serde_json::json!({}));
+    assert_eq!(e1.seq, 1);
+    assert_eq!(e2.seq, 2);
+}
+
+#[test]
+fn since_returns_events_after_seq() {
+    let store = EventStore::new();
+    let id = Uuid::now_v7();
+    for i in 0..5 {
+        store.push(id, format!("event.{i}"), "test", serde_json::json!({}));
+    }
+    let events = store.since(id, 2);
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0].seq, 3);
+    assert_eq!(events[2].seq, 5);
+}
+
+#[test]
+fn since_returns_all_on_zero() {
+    let store = EventStore::new();
+    let id = Uuid::now_v7();
+    store.push(id, "a", "test", serde_json::json!({}));
+    store.push(id, "b", "test", serde_json::json!({}));
+    assert_eq!(store.since(id, 0).len(), 2);
+}
+
+#[test]
+fn since_returns_empty_for_unknown_agent() {
+    let store = EventStore::new();
+    assert!(store.since(Uuid::now_v7(), 0).is_empty());
+}
+
+#[test]
+fn ring_buffer_caps_at_max_events() {
+    let store = EventStore::new();
+    let id = Uuid::now_v7();
+    for _ in 0..(MAX_EVENTS + 10) {
+        store.push(id, "x", "test", serde_json::json!({}));
+    }
+    let events = store.since(id, 0);
+    assert_eq!(events.len(), MAX_EVENTS);
+    // Oldest events are dropped; min seq should be > 10.
+    assert!(events[0].seq > 10);
+}
+
+#[test]
+fn subscribe_receives_live_events() {
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let store = EventStore::new();
+        let id = Uuid::now_v7();
+        let mut rx = store.subscribe(id);
+        store.push(id, "live.event", "test", serde_json::json!({"x": 1}));
+        let ev = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            rx.recv(),
+        )
+        .await
+        .expect("timeout")
+        .expect("recv");
+        assert_eq!(ev.kind, "live.event");
+        assert_eq!(ev.data["x"], 1);
+    });
+}
+
+#[test]
+fn multiple_agents_are_independent() {
+    let store = EventStore::new();
+    let a = Uuid::now_v7();
+    let b = Uuid::now_v7();
+    store.push(a, "a.event", "test", serde_json::json!({}));
+    store.push(a, "a.event", "test", serde_json::json!({}));
+    store.push(b, "b.event", "test", serde_json::json!({}));
+    assert_eq!(store.since(a, 0).len(), 2);
+    assert_eq!(store.since(b, 0).len(), 1);
+    // Seq is per-agent, starts at 1.
+    assert_eq!(store.since(b, 0)[0].seq, 1);
+}
+
+// ── EventStore persistence tests ──────────────────────────────────────
+
+#[tokio::test]
+async fn events_persist_to_redb_and_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let agent_id = Uuid::now_v7();
+
+    // Write events to store.
+    {
+        use crossmessage_hub::store::Store;
+        let store = std::sync::Arc::new(Store::open(dir.path().to_path_buf()).await.unwrap());
+        let events = EventStore::with_store(std::sync::Arc::clone(&store));
+        events.push(agent_id, "turn.started", "test", serde_json::json!({"turn": 1}));
+        events.push(agent_id, "tool.started", "test", serde_json::json!({"tool": "Bash"}));
+        // Give async persist time to complete.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        // Verify persisted directly from store.
+        let persisted = store.events_since(agent_id, 0, 100).await.unwrap();
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(persisted[0].kind, "turn.started");
+        assert_eq!(persisted[1].kind, "tool.started");
+    }
+
+    // Reopen store and warm up — events should be in ring buffer.
+    {
+        use crossmessage_hub::store::Store;
+        let store = std::sync::Arc::new(Store::open(dir.path().to_path_buf()).await.unwrap());
+        let events = EventStore::with_store_and_warmup(
+            std::sync::Arc::clone(&store),
+            &[agent_id],
+        )
+        .await;
+        let ring = events.since(agent_id, 0);
+        assert_eq!(ring.len(), 2);
+        assert_eq!(ring[0].kind, "turn.started");
+        assert_eq!(ring[1].kind, "tool.started");
+    }
+}
+
+#[tokio::test]
+async fn prune_events_removes_old_entries() {
+    use crossmessage_hub::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let agent_id = Uuid::now_v7();
+    let store = std::sync::Arc::new(Store::open(dir.path().to_path_buf()).await.unwrap());
+    let events = EventStore::with_store(std::sync::Arc::clone(&store));
+
+    events.push(agent_id, "old", "test", serde_json::json!({}));
+    events.push(agent_id, "new", "test", serde_json::json!({}));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+    // Prune with far-future cutoff — should remove all.
+    let removed = store.prune_events(agent_id, i64::MAX).await.unwrap();
+    assert_eq!(removed, 2);
+
+    let remaining = store.events_since(agent_id, 0, 100).await.unwrap();
+    assert!(remaining.is_empty());
+}
+
+// ── Telemetry HTTP endpoint tests ─────────────────────────────────────
+
+#[tokio::test]
+async fn telemetry_ingest_requires_auth() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    // No auth.
+    let res = client
+        .post(hub.url("/api/agents/telemetry"))
+        .json(&serde_json::json!({"events": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn telemetry_ingest_rejects_non_child_token() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    // Leader token (shared) has no agent_id → rejected.
+    let res = client
+        .post(hub.url("/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({"events": [{"kind": "turn.started", "data": {}}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 400);
+}
+
+// ── UI snapshot tests ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn snapshot_requires_leader_token() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    let res = client
+        .get(hub.url("/api/ui/snapshot"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 401);
+}
+
+#[tokio::test]
+async fn snapshot_returns_valid_json_for_leader() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    let res = client
+        .get(hub.url("/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert!(body["agents"].is_array());
+    assert!(body["launches"].is_array());
+    assert!(body["server_time"].is_number());
+}
+
+#[tokio::test]
+async fn ui_console_served_at_slash_ui() {
+    let hub = TestHub::start().await;
+    let client = reqwest::Client::new();
+
+    let res = client
+        .get(hub.url("/ui"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let ct = res.headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(ct.contains("text/html"));
+}

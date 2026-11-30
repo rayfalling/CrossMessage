@@ -202,3 +202,156 @@ def test_pretool_use_allows_the_main_session_and_other_tools(monkeypatch) -> Non
         },
     )
     assert other_server == {}
+
+
+# ── Telemetry tests ───────────────────────────────────────────────────
+
+def test_send_telemetry_does_nothing_without_env(monkeypatch) -> None:
+    """_send_telemetry must not raise when CM_HUB or CM_TOKEN are absent."""
+    monkeypatch.delenv("CM_HUB", raising=False)
+    monkeypatch.delenv("CM_TOKEN", raising=False)
+    # Should return silently, no exception.
+    hooks._send_telemetry("turn.started", {"turn": 1})
+
+
+def test_send_telemetry_fires_post(monkeypatch) -> None:
+    """_send_telemetry must POST to <hub>/api/agents/telemetry with the token."""
+    import urllib.request
+
+    captured: list[dict] = []
+
+    class FakeResponse:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    def fake_urlopen(req, timeout=None):
+        captured.append({"url": req.full_url, "auth": req.get_header("Authorization")})
+        return FakeResponse()
+
+    monkeypatch.setenv("CM_HUB", "http://hub:8080")
+    monkeypatch.setenv("CM_TOKEN", "test-token-abc")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    hooks._send_telemetry("tool.started", {"tool": "Bash"})
+
+    assert len(captured) == 1
+    assert captured[0]["url"] == "http://hub:8080/api/agents/telemetry"
+    assert "test-token-abc" in captured[0]["auth"]
+
+
+def test_handle_posttooluse_emits_tool_completed(monkeypatch, tmp_path) -> None:
+    """PostToolUse hook emits tool.completed telemetry."""
+    posted: list[tuple[str, dict]] = []
+
+    monkeypatch.setenv("CM_HUB", "http://hub:8080")
+    monkeypatch.setenv("CM_TOKEN", "tok")
+
+    def fake_send(kind: str, data: dict) -> None:
+        posted.append((kind, data))
+
+    monkeypatch.setattr(hooks, "_send_telemetry", fake_send)
+
+    hooks._handle_posttooluse({
+        "tool_name": "Bash",
+        "tool_use_id": "call_01",
+        "tool_response": {"output": "exit 0"},
+        "tool_error": False,
+    })
+
+    assert len(posted) == 1
+    kind, data = posted[0]
+    assert kind == "tool.completed"
+    assert data["tool"] == "Bash"
+    assert data["call_id"] == "call_01"
+    assert data["ok"] is True
+    assert "exit 0" in data["result"]
+
+
+def test_handle_posttooluse_marks_failed_tools(monkeypatch) -> None:
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(hooks, "_send_telemetry", lambda k, d: posted.append((k, d)))
+
+    hooks._handle_posttooluse({
+        "tool_name": "Bash",
+        "tool_use_id": "call_02",
+        "tool_response": {},
+        "tool_error": True,
+    })
+
+    assert posted[0][1]["ok"] is False
+
+
+def test_handle_prompt_emits_turn_started(monkeypatch, tmp_path) -> None:
+    """UserPromptSubmit hook emits turn.started telemetry."""
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(hooks, "_send_telemetry", lambda k, d: posted.append((k, d)))
+    monkeypatch.setenv("CM_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("CM_MACHINE", "m")
+    monkeypatch.setenv("CM_AGENT", "a")
+
+    import io, sys
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": str(tmp_path),
+        "prompt": "hello world",
+        "turn_number": 3,
+    })))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+
+    hooks.main(["user-prompt-submit"])
+
+    turn_events = [(k, d) for k, d in posted if k == "turn.started"]
+    assert len(turn_events) == 1
+    assert turn_events[0][1]["prompt"] == "hello world"
+    assert turn_events[0][1]["turn"] == 3
+
+
+def test_handle_stop_emits_turn_completed(monkeypatch, tmp_path) -> None:
+    """Stop hook emits turn.completed telemetry."""
+    posted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(hooks, "_send_telemetry", lambda k, d: posted.append((k, d)))
+    monkeypatch.setenv("CM_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("CM_MACHINE", "m")
+    monkeypatch.setenv("CM_AGENT", "a")
+
+    import io, sys
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({
+        "hook_event_name": "Stop",
+        "cwd": str(tmp_path),
+        "stop_reason": "end_turn",
+        "turn_number": 3,
+    })))
+    monkeypatch.setattr(sys, "stdout", io.StringIO())
+
+    hooks.main(["stop"])
+
+    stop_events = [(k, d) for k, d in posted if k == "turn.completed"]
+    assert len(stop_events) == 1
+    assert stop_events[0][1]["stop_reason"] == "end_turn"
+
+
+def test_send_telemetry_truncates_large_data(monkeypatch) -> None:
+    """Data fields exceeding 1024 chars are truncated before POST."""
+    import urllib.request
+
+    bodies: list[bytes] = []
+
+    class FakeResp:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    def fake_urlopen(req, timeout=None):
+        bodies.append(req.data)
+        return FakeResp()
+
+    monkeypatch.setenv("CM_HUB", "http://hub:8080")
+    monkeypatch.setenv("CM_TOKEN", "tok")
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    hooks._send_telemetry("tool.started", {"args": "x" * 20_000})
+
+    assert bodies
+    payload = json.loads(bodies[0])
+    args = payload["events"][0]["data"]["args"]
+    assert len(args) <= 1024 + len(" [truncated]")
+    assert args.endswith("[truncated]")
