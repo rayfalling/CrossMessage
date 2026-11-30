@@ -4,6 +4,7 @@ pub mod admin;
 pub mod agents;
 pub mod files;
 pub mod proxy_admin;
+pub mod web;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -37,6 +38,9 @@ pub fn router(state: Arc<AppState>) -> Router {
 
     Router::new()
         .route("/health", get(health))
+        .route("/ui", get(web::ui_console))
+        .route("/ui/", get(web::ui_console))
+        .route("/api/ui/snapshot", get(web::ui_snapshot))
         .route("/api/agents", get(agents))
         .route("/api/lookup", get(agents::lookup))
         .route("/api/create", post(proxy_admin::create))
