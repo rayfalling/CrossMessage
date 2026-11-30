@@ -238,17 +238,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     temp.as_file()
         .sync_all()
         .context("syncing the temporary config")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(mode))
-            .context("setting config permissions")?;
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = mode;
-    }
+    crossmessage_secure_fs::secure_file(temp.path()).context("setting config permissions")?;
+    let _ = mode;
     temp.persist(path)
         .map_err(|error| anyhow!("replacing {}: {error}", path.display()))?;
     #[cfg(unix)]

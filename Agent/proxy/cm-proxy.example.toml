@@ -13,6 +13,9 @@ name = "runner-1"
 # Empty derives a stable OS/machine fingerprint. Set it explicitly to bind the
 # proxy token to a value you control.
 machine_code = ""
+# Persistent launch records. Default: `config` next to the executable, falling
+# back to the platform state directory when that path is not writable.
+# state_dir = "/var/lib/crossmessage/proxy"
 
 # Concurrency and reconnection.
 max_launches = 4                # globally running launches

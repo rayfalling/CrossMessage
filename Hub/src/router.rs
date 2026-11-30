@@ -432,8 +432,6 @@ mod tests {
             identities: DashMap::new(),
             identity_gate: tokio::sync::Mutex::new(()),
             connections: Arc::new(Semaphore::new(1)),
-            hosts: DashMap::new(),
-            launches: DashMap::new(),
             auth: Arc::new(std::sync::RwLock::new(crate::auth::AuthState::from_parts(
                 crate::auth::Trust::Shared,
                 "",
@@ -443,6 +441,7 @@ mod tests {
             ))),
             proxies: Arc::new(crate::proxy::ProxyRegistry::new()),
             kicks: DashMap::new(),
+            create_limits: DashMap::new(),
             auth_conns: DashMap::new(),
             admin_secret: String::new(),
             shutdown: CancellationToken::new(),

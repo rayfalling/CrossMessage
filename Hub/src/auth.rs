@@ -174,6 +174,8 @@ impl AuthKind {
 pub struct AuthIdentity {
     pub role: Role,
     pub agent_id: Option<Uuid>,
+    /// The role-token management id, when the caller used a per-agent token.
+    pub token_id: Option<Uuid>,
     pub shared: bool,
 }
 
@@ -182,6 +184,7 @@ impl AuthIdentity {
         Self {
             role: Role::Leader,
             agent_id: None,
+            token_id: None,
             shared: true,
         }
     }
@@ -190,60 +193,13 @@ impl AuthIdentity {
         Self {
             role: record.role.effective(),
             agent_id: None,
+            token_id: Some(record.id),
             shared: false,
         }
     }
 
     pub fn is_leader(&self) -> bool {
         self.role.is_leader()
-    }
-}
-
-/// Legacy per-agent credential record. It is no longer issued or checked; it
-/// remains only so old rows can be read and migrated by the operator.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CredentialRecord {
-    pub hash: String,
-    #[serde(default)]
-    pub agent_id: Option<Uuid>,
-    #[serde(default)]
-    pub address: Option<String>,
-    pub role: Role,
-    pub created_at: i64,
-    #[serde(default)]
-    pub expires_at: Option<i64>,
-    #[serde(default)]
-    pub revoked: bool,
-}
-
-impl CredentialRecord {
-    pub fn is_active(&self, now: i64) -> bool {
-        !self.revoked && self.expires_at.is_none_or(|expires| expires > now)
-    }
-}
-
-/// Legacy authorization record. The revision removed the second grant; the
-/// type remains for reading old data only.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum AuthorizationOrigin {
-    HostLaunch,
-    UserGrant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AuthorizationRecord {
-    pub agent_id: Uuid,
-    pub authorized_at: i64,
-    pub authorized_by: String,
-    pub origin: AuthorizationOrigin,
-    #[serde(default)]
-    pub revoked_at: Option<i64>,
-}
-
-impl AuthorizationRecord {
-    pub fn is_active(&self) -> bool {
-        self.revoked_at.is_none()
     }
 }
 

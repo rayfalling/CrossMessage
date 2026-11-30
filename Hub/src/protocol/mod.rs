@@ -6,8 +6,6 @@
 pub mod codec;
 pub mod envelope;
 
-use std::collections::HashMap;
-
 use serde::{Deserialize, Deserializer, Serialize};
 use uuid::Uuid;
 
@@ -61,60 +59,6 @@ pub struct Hello {
     #[serde(default)]
     pub codecs: Vec<String>,
     pub agent: AgentInfo,
-    /// Present only for a remote-host daemon (v2).
-    #[serde(default)]
-    pub host: Option<HostRegistration>,
-}
-
-/// A launch template advertised by `cm-host`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostTemplate {
-    pub name: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub headless: bool,
-    #[serde(default)]
-    pub rooms: Vec<String>,
-    /// Machine/harness used for the child agent identity.
-    pub machine: String,
-    pub harness: String,
-    /// Short-name pattern; `{launch_id}` is replaced. Defaults to
-    /// `<template>-<launch_id[..8]>`.
-    #[serde(default)]
-    pub agent_name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HostRegistration {
-    pub templates: Vec<HostTemplate>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HostCommand {
-    Launch,
-    Stop,
-    Wake,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HostResultStatus {
-    Accepted,
-    Rejected,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LaunchState {
-    Accepted,
-    Starting,
-    Running,
-    Exited,
-    Failed,
-    Stopped,
-    Unreachable,
 }
 
 fn deserialize_token<'de, D>(deserializer: D) -> Result<String, D::Error>
@@ -185,28 +129,6 @@ pub enum ClientFrame {
         since: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<i64>,
-    },
-    HostResult {
-        request_id: Uuid,
-        status: HostResultStatus,
-        #[serde(default)]
-        launch_id: Option<Uuid>,
-        #[serde(default)]
-        code: Option<String>,
-        #[serde(default)]
-        message: Option<String>,
-    },
-    HostEvent {
-        launch_id: Uuid,
-        state: LaunchState,
-        #[serde(default)]
-        pid: Option<u32>,
-        #[serde(default)]
-        exit_code: Option<i32>,
-        #[serde(default)]
-        message: Option<String>,
-        #[serde(default)]
-        started_at: Option<i64>,
     },
 }
 
@@ -314,23 +236,6 @@ pub enum ServerFrame {
         code: Option<crate::error::ErrorCode>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message: Option<String>,
-    },
-    HostCmd {
-        request_id: Uuid,
-        command: HostCommand,
-        launch_id: Uuid,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        template: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        room: Option<String>,
-        #[serde(default)]
-        params: HashMap<String, String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent: Option<AgentInfo>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        credential: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        session: Option<String>,
     },
     Error {
         code: crate::error::ErrorCode,

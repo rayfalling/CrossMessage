@@ -19,6 +19,7 @@ path = "src/lib.rs"
 anyhow = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
+crossmessage-secure-fs = { path = "../SecureFs" }
 hex = "0.4"
 hmac = "0.12"
 rand = "0.9"

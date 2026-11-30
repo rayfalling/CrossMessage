@@ -242,7 +242,11 @@ fn restrict_permissions(path: &Path, mode: u32) {
 }
 
 #[cfg(not(unix))]
-fn restrict_permissions(_path: &Path, _mode: u32) {}
+fn restrict_permissions(path: &Path, _mode: u32) {
+    if let Err(err) = crossmessage_secure_fs::secure_file(path) {
+        tracing::warn!(path = %path.display(), %err, "failed to restrict permissions");
+    }
+}
 
 /// Hub URL suitable for `CM_HUB`: strip a `/ws` or `/ws/proxy` suffix because
 /// adapters derive the WebSocket path themselves.

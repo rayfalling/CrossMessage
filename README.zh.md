@@ -59,6 +59,7 @@ CrossMessage/
 │   ├── proxy/        cm-proxy —— 机器级 create/wake 守护进程
 │   └── host/         已废弃的远端 host daemon（Hub 已拒绝）
 ├── Cli/              cmctl —— 本地运维 CLI
+├── SecureFs/         共享工具：chmod 0600 / Windows 仅当前用户 ACL
 ├── docs/             架构与安全说明
 ├── examples/         示例演练
 ├── README.md

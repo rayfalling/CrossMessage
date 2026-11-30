@@ -18,13 +18,11 @@ use crate::auth::{
     AuthKind, Role, TokenRecord, Trust, credential_hash, ct_eq_hash, secret_hash, session_hash,
 };
 use crate::error::{ErrorCode, HubError};
-use crate::host::HostConnection;
 use crate::net::ws::{Outbound, writer};
 use crate::protocol::{
-    AgentInfo, ClientFrame, Codec, Envelope, Hello, HostRegistration, HostResultStatus,
-    IncomingMessage, LaunchState, LookupMatch, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, RenameStatus,
-    RoomAction, RoomResponseAction, SendStatus, ServerFrame, WireFrame, validate_agent_info,
-    validate_room_name,
+    AgentInfo, ClientFrame, Codec, Envelope, Hello, IncomingMessage, LookupMatch, PROTOCOL_VERSION,
+    PROTOCOL_VERSION_V2, RenameStatus, RoomAction, RoomResponseAction, SendStatus, ServerFrame,
+    WireFrame, validate_agent_info, validate_room_name,
 };
 use crate::registry::AgentEntry;
 use crate::router;
@@ -55,7 +53,6 @@ pub async fn run(
         agent: agent_info,
         protocol,
         auth,
-        host,
         requested_role,
     } = accepted;
 
@@ -104,17 +101,6 @@ pub async fn run(
             Ok(_) => state.rooms.add(room, agent_id),
             Err(err) => tracing::warn!(%err, room, "failed to auto-join room"),
         }
-    }
-
-    if let Some(registration) = host {
-        state.hosts.insert(
-            agent_id,
-            HostConnection {
-                conn_id,
-                address: agent_info.address(),
-                templates: registration.templates,
-            },
-        );
     }
 
     let record = AgentRecord::from_info(agent_id, &agent_info)
@@ -575,7 +561,6 @@ struct AcceptedHello {
     agent: AgentInfo,
     protocol: u8,
     auth: AuthKind,
-    host: Option<HostRegistration>,
     requested_role: Option<Role>,
 }
 
@@ -638,18 +623,11 @@ async fn accept_hello(state: &AppState, hello: Hello) -> Result<AcceptedHello, H
         validate_room_name(room)
             .map_err(|message| HelloFailure::new(ErrorCode::InvalidFrame, message))?;
     }
-    if hello.host.is_some() {
-        return Err(HelloFailure::new(
-            ErrorCode::InvalidFrame,
-            "host registration was removed in the v2 revision; use cm-proxy",
-        ));
-    }
     Ok(AcceptedHello {
         codec,
         agent: hello.agent,
         protocol: hello.protocol,
         auth,
-        host: None,
         requested_role: hello.requested_role,
     })
 }
@@ -790,37 +768,6 @@ async fn handle_frame(state: &Arc<AppState>, entry: &Arc<AgentEntry>, frame: Cli
         } => {
             handle_lookup(
                 state, entry, request_id, name, machine, harness, limit, since, until,
-            )
-            .await;
-            true
-        }
-        ClientFrame::HostResult {
-            request_id,
-            status,
-            launch_id,
-            code,
-            message,
-        } => {
-            handle_host_result(state, entry, request_id, status, launch_id, code, message).await;
-            true
-        }
-        ClientFrame::HostEvent {
-            launch_id,
-            state: launch_state,
-            pid,
-            exit_code,
-            message,
-            started_at,
-        } => {
-            handle_host_event(
-                state,
-                entry,
-                launch_id,
-                launch_state,
-                pid,
-                exit_code,
-                message,
-                started_at,
             )
             .await;
             true
@@ -1175,11 +1122,6 @@ async fn handle_rename(
                         .remember_agent(record)
                         .await
                         .map_err(|err| HubError::Internal(err.to_string()));
-                    let updated = state
-                        .store
-                        .update_credential_address(entry.id, &address)
-                        .await
-                        .map_err(|err| HubError::Internal(err.to_string()));
                     if stored.is_ok() {
                         state.proxies.update_launch_identity(
                             entry.id,
@@ -1188,10 +1130,7 @@ async fn handle_rename(
                             &info.name,
                         );
                     }
-                    match (stored, updated) {
-                        (Ok(()), Ok(())) => Ok(()),
-                        (Err(err), _) | (_, Err(err)) => Err(err),
-                    }
+                    stored
                 }
             }
         }
@@ -1339,105 +1278,6 @@ fn send_frame_closing(entry: &AgentEntry, frame: &ServerFrame) -> bool {
     true
 }
 
-async fn handle_host_result(
-    state: &Arc<AppState>,
-    entry: &Arc<AgentEntry>,
-    request_id: Uuid,
-    status: HostResultStatus,
-    launch_id: Option<Uuid>,
-    code: Option<String>,
-    message: Option<String>,
-) {
-    if !state.hosts.contains_key(&entry.id) {
-        send_error(entry, HubError::NotAuthorized);
-        return;
-    }
-    if let Some(launch_id) = launch_id
-        && let Some(mut record) = state.launches.get_mut(&launch_id)
-    {
-        if record.host_id != entry.id {
-            send_error(entry, HubError::NotAuthorized);
-            return;
-        }
-        match status {
-            HostResultStatus::Accepted => record.state = LaunchState::Starting,
-            HostResultStatus::Rejected => {
-                record.state = LaunchState::Failed;
-                record.message = Some(
-                    message
-                        .clone()
-                        .or_else(|| code.clone())
-                        .unwrap_or_else(|| "host rejected the launch".to_string()),
-                );
-            }
-        }
-    }
-    state
-        .store
-        .audit(
-            "host_launch_result",
-            serde_json::json!({
-                "host_id": entry.id,
-                "request_id": request_id,
-                "status": status,
-                "launch_id": launch_id,
-                "code": code,
-                "message": message,
-            }),
-        )
-        .await;
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_host_event(
-    state: &Arc<AppState>,
-    entry: &Arc<AgentEntry>,
-    launch_id: Uuid,
-    launch_state: LaunchState,
-    pid: Option<u32>,
-    exit_code: Option<i32>,
-    message: Option<String>,
-    started_at: Option<i64>,
-) {
-    if !state.hosts.contains_key(&entry.id) {
-        send_error(entry, HubError::NotAuthorized);
-        return;
-    }
-    if let Some(mut record) = state.launches.get_mut(&launch_id) {
-        if record.host_id != entry.id {
-            send_error(entry, HubError::NotAuthorized);
-            return;
-        }
-        record.state = launch_state;
-        if pid.is_some() {
-            record.pid = pid;
-        }
-        if exit_code.is_some() {
-            record.exit_code = exit_code;
-        }
-        if started_at.is_some() {
-            record.started_at = started_at;
-        }
-        if message.is_some() {
-            record.message = message.clone();
-        }
-    }
-    state
-        .store
-        .audit(
-            "host_launch_event",
-            serde_json::json!({
-                "host_id": entry.id,
-                "launch_id": launch_id,
-                "state": launch_state,
-                "pid": pid,
-                "exit_code": exit_code,
-                "message": message,
-            }),
-        )
-        .await;
-}
-
 fn member_names(state: &AppState, room: &str) -> Vec<String> {
     let mut names: Vec<String> = state
         .rooms
@@ -1525,26 +1365,6 @@ pub(crate) async fn cleanup(state: &Arc<AppState>, entry: &Arc<AgentEntry>) {
         return;
     }
     state.rooms.remove_agent(entry.id);
-    let removed_host = state
-        .hosts
-        .remove_if(&entry.id, |_, host| host.conn_id == entry.conn_id)
-        .is_some();
-    if removed_host {
-        for mut launch in state.launches.iter_mut() {
-            if launch.host_id == entry.id
-                && !matches!(
-                    launch.state,
-                    LaunchState::Exited
-                        | LaunchState::Failed
-                        | LaunchState::Stopped
-                        | LaunchState::Unreachable
-                )
-            {
-                launch.state = LaunchState::Unreachable;
-                launch.message = Some("host disconnected".to_string());
-            }
-        }
-    }
     // Snapshot only, under the gate, so a takeover cannot add ephemeral rows
     // that this cleanup would then delete. The actual delete happens after the
     // gate is released and does not block new hellos.

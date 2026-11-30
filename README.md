@@ -59,6 +59,7 @@ CrossMessage/
 │   ├── proxy/        cm-proxy — machine-level create/wake daemon
 │   └── host/         Deprecated remote-host daemon (rejected by the Hub)
 ├── Cli/              cmctl — local operator CLI
+├── SecureFs/         Shared helper: chmod 0600 / Windows user-only ACL
 ├── docs/             Architecture and security notes
 ├── examples/         Walkthroughs
 ├── README.md

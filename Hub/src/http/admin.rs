@@ -89,7 +89,12 @@ pub async fn agents(State(state): State<Arc<AppState>>, headers: HeaderMap) -> R
         .collect();
     Json(serde_json::json!({
         "agents": agents,
-        "launches": state.proxies.launches(),
+        "launches": state
+            .proxies
+            .launches()
+            .iter()
+            .map(crate::proxy::LaunchRecord::public_json)
+            .collect::<Vec<_>>(),
         "server_time": crate::util::now_ms(),
     }))
     .into_response()
@@ -491,7 +496,7 @@ pub async fn launch(
         return error_response(&err);
     }
     match state.proxies.get_launch(launch_id) {
-        Some(launch) => Json(serde_json::json!({"launch": launch})).into_response(),
+        Some(launch) => Json(serde_json::json!({"launch": launch.public_json()})).into_response(),
         None => error_response(&HubError::UnknownAgent(launch_id.to_string())),
     }
 }

@@ -156,7 +156,7 @@ async fn shared_proxy_creates_a_member_child_and_wakes_it() -> anyhow::Result<()
     assert_eq!(wake["launch_id"], launch_id);
     assert_eq!(wake["session"], "child-session");
 
-    let admin_secret = std::fs::read_to_string(hub.dir.path().join("admin.secret"))?;
+    let admin_secret = std::fs::read_to_string(hub.dir.path().join("config").join("admin.secret"))?;
     let agents: serde_json::Value = reqwest::Client::new()
         .get(hub.url("/_admin/agents"))
         .bearer_auth(admin_secret.trim())
@@ -431,5 +431,43 @@ async fn shared_proxy_reconnect_keeps_launches_wakeable() -> anyhow::Result<()> 
     let wake = recv_json(&mut proxy).await?;
     assert_eq!(wake["command"], "wake");
     assert_eq!(wake["session"], "child-session");
+    Ok(())
+}
+
+#[tokio::test]
+async fn create_is_rate_limited_per_token_identity() -> anyhow::Result<()> {
+    let hub = TestHub::start().await;
+    let mut proxy = proxy_ws(&hub).await?;
+    assert_eq!(
+        hello_proxy(&mut proxy, "lin", "").await?["t"],
+        "proxy_welcome"
+    );
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "machine": "lin",
+        "harness": "claude-code",
+        "cwd": "/tmp/limit-1",
+        "prompt": "work",
+    });
+    let first = client
+        .post(hub.url("/api/create"))
+        .bearer_auth(&hub.token)
+        .json(&body)
+        .send()
+        .await?;
+    assert_eq!(first.status(), reqwest::StatusCode::ACCEPTED);
+
+    let second = client
+        .post(hub.url("/api/create"))
+        .bearer_auth(&hub.token)
+        .json(&serde_json::json!({
+            "machine": "lin",
+            "harness": "claude-code",
+            "cwd": "/tmp/limit-2",
+            "prompt": "work",
+        }))
+        .send()
+        .await?;
+    assert_eq!(second.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     Ok(())
 }

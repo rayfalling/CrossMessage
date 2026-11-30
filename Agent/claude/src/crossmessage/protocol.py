@@ -218,6 +218,15 @@ def derive_agent_name(cwd: str) -> str:
     return f"claude-{digest}"
 
 
+def _canonical_path(value: str) -> str:
+    try:
+        if not os.path.exists(value):
+            return value
+        return os.path.realpath(value)
+    except OSError:
+        return value
+
+
 def identity_from_env(
     env: Mapping[str, str] | None = None,
     *,
@@ -236,14 +245,14 @@ def identity_from_env(
     env = os.environ if env is None else env
     machine = env.get("CM_MACHINE") or socket.gethostname()
     harness = env.get("CM_HARNESS") or DEFAULT_HARNESS
+    workdir = _canonical_path(
+        cwd
+        or env.get("CM_CWD")
+        or env.get("CLAUDE_PROJECT_DIR")
+        or os.getcwd()
+    )
     name = env.get("CM_AGENT") or ""
     if not name:
-        workdir = (
-            cwd
-            or env.get("CM_CWD")
-            or env.get("CLAUDE_PROJECT_DIR")
-            or os.getcwd()
-        )
         name = derive_agent_name(workdir)
     if _session_kind_is_child(env):
         # A background/split-pane session is a separate process that inherits
@@ -261,7 +270,7 @@ def identity_from_env(
         machine=machine,
         harness=harness,
         name=name,
-        cwd=cwd or env.get("CM_CWD") or env.get("CLAUDE_PROJECT_DIR") or os.getcwd(),
+        cwd=workdir,
     )
 
 

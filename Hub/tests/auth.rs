@@ -66,7 +66,6 @@ fn hello_v2(
         token: token.to_string(),
         credential: String::new(),
         requested_role,
-        host: None,
         codecs: vec!["json".to_string()],
         agent: agent(machine, harness, name, id, session),
     }))
@@ -81,7 +80,6 @@ async fn credential_mode_rejects_v1_clients() -> anyhow::Result<()> {
         token: hub.token.clone(),
         credential: String::new(),
         requested_role: None,
-        host: None,
         codecs: vec!["json".to_string()],
         agent: agent("m1", "cc", "legacy", None, None),
     }))?;
@@ -225,7 +223,6 @@ async fn headless_session_secret_binds_and_rejects_a_wrong_secret() -> anyhow::R
             token: raw.to_string(),
             credential: String::new(),
             requested_role: None,
-            host: None,
             codecs: vec!["json".to_string()],
             agent: AgentInfo {
                 machine: "m1".to_string(),

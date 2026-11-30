@@ -37,9 +37,10 @@ pub async fn create(
     headers: HeaderMap,
     Json(request): Json<CreateRequest>,
 ) -> Response {
-    if let Err(err) = require_leader(&state, &headers).await {
-        return error_response(&err);
-    }
+    let identity = match require_leader(&state, &headers).await {
+        Ok(identity) => identity,
+        Err(err) => return error_response(&err),
+    };
     if request.machine.trim().is_empty()
         || request.harness.trim().is_empty()
         || request.cwd.trim().is_empty()
@@ -73,6 +74,20 @@ pub async fn create(
             tracing::error!(%err, "failed to check workspace roles");
             return error_response(&HubError::Internal("workspace check failed".to_string()));
         }
+    }
+
+    let rate_key = match identity.token_id {
+        Some(id) => format!("token:{id}"),
+        None => "shared".to_string(),
+    };
+    if !state.cfg.create_rate_limit.is_zero() {
+        let now = crate::util::now_ms();
+        if let Some(previous) = state.create_limits.get(&rate_key).map(|entry| *entry)
+            && now - previous < state.cfg.create_rate_limit.as_millis() as i64
+        {
+            return error_response(&HubError::RateLimited);
+        }
+        state.create_limits.insert(rate_key, now);
     }
 
     let pepper = match state.auth.read() {

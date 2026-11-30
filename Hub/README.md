@@ -46,11 +46,11 @@ TOML > defaults.
 
 | Section | Keys |
 | ------- | ---- |
-| `[server]` | `bind`, `data_dir` |
+| `[server]` | `bind`, `data_dir`, `state_dir` (launch records and `admin.secret`; defaults to `config` next to the executable) |
 | `[auth]` | `trust` (`shared` / `credential`), `pepper`, `token` (shared global token) |
 | `[[auth.tokens]]` | `id`, `role` (`member` / `leader`), `hmac_sha256`, `revoked` — credential mode only |
 | `[[auth.proxies]]` | `id`, `machine`, `machine_code`, `hmac_sha256`, `revoked` — credential mode only |
-| `[limits]` | `max_message_bytes`, `max_file_bytes`, `hello_timeout_ms`, `outbound_queue`, `outbound_queue_bytes`, `max_connections`, `send_result_ttl_ms` |
+| `[limits]` | `max_message_bytes`, `max_file_bytes`, `hello_timeout_ms`, `outbound_queue`, `outbound_queue_bytes`, `max_connections`, `send_result_ttl_ms`, `create_rate_limit_ms` |
 | `[heartbeat]` | `interval_ms`, `timeout_ms` |
 | `[retention]` | `inbox_ttl_ms`, `max_inbox_per_agent`, `room_history_max`, `file_ttl_ms` |
 
@@ -59,9 +59,10 @@ Tokens and proxy tokens are issued and revoked by `cmctl`; the config file is
 the single source of truth.
 
 `data_dir` defaults to `Hub/data` relative to the process working directory.
-Runtime state: `hub.redb`, `files/<sha256>`, `logs/rooms/<room>-<hash8>.jsonl`,
-`logs/audit-YYYYMMDD.jsonl`, `tmp/`, and `admin.secret` (loopback operator
-secret, mode 0600). A retention sweep runs every 60 seconds.
+Runtime state in `data_dir`: `hub.redb`, `files/<sha256>`, `logs/rooms/<room>-<hash8>.jsonl`,
+`logs/audit-YYYYMMDD.jsonl`, `tmp/`. In `state_dir`: `admin.secret` (loopback
+operator secret) and `launches.json` (persisted proxy launches); both are
+restricted to the current user. A retention sweep runs every 60 seconds.
 
 ## HTTP and WebSocket surface (v2 revision target)
 
@@ -94,7 +95,7 @@ Removed relative to the 2026-11-29 draft: `/api/authorize*`, `/api/enroll`,
 | `src/http/` | Health, agents, lookup, create/stop/wake, loopback operator |
 | `src/store/` | redb persistence and JSONL audit/room logs |
 | `src/registry.rs`, `src/rooms.rs`, `src/router.rs` | Presence, membership, routing |
-| `src/proxy.rs` | Proxy registry, harness routing, launch records (replaces `host.rs`) |
+| `src/proxy.rs` | Proxy registry, harness routing, persisted launch records |
 | `tests/` | Integration tests, retention, fixtures, schema validation |
 
 `protocol/schema/` and `protocol/fixtures/` are parsed by

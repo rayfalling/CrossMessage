@@ -41,17 +41,35 @@ async fn main() -> Result<()> {
         )
         .init();
     let cli = Cli::parse();
+    crossmessage_secure_fs::secure_file(&cli.config)
+        .with_context(|| format!("securing {}", cli.config.display()))?;
     check_config_permissions(&cli.config)?;
     let file = ProxyFile::load(&cli.config)?;
     let harnesses = file.harness_map();
     let proxy = file.proxy;
+    let requested = proxy.resolved_state_dir();
+    let state_dir = match std::fs::create_dir_all(&requested) {
+        Ok(()) => requested,
+        Err(err) => {
+            let fallback = crate::config::platform_state_dir();
+            tracing::warn!(
+                %err,
+                requested = %requested.display(),
+                fallback = %fallback.display(),
+                "state directory is not writable; using the platform state directory"
+            );
+            std::fs::create_dir_all(&fallback)?;
+            fallback
+        }
+    };
     tracing::info!(
         machine = %proxy.machine,
         name = %proxy.name,
         harnesses = harnesses.len(),
+        state_dir = %state_dir.display(),
         "starting cm-proxy"
     );
-    let runtime = Arc::new(Runtime::new(proxy, harnesses));
+    let runtime = Arc::new(Runtime::open(proxy, harnesses, state_dir).map_err(anyhow::Error::msg)?);
     reconnect_loop(runtime).await
 }
 
@@ -178,6 +196,9 @@ async fn run_connection(runtime: Arc<Runtime>) -> Result<ConnectionEnd> {
             IncomingFrame::ProxyWelcome { proxy_id, features } => {
                 welcomed = true;
                 tracing::info!(%proxy_id, features = ?features, "registered with hub");
+                for event in runtime.startup_events() {
+                    runtime.send(&event);
+                }
             }
             IncomingFrame::ProxyCmd(command) => {
                 let runtime = Arc::clone(&runtime);

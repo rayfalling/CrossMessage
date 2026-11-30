@@ -167,7 +167,7 @@ impl fmt::Debug for ProxyCommand {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentRef {
     #[serde(default)]
     pub machine: String,
@@ -178,7 +178,7 @@ pub struct AgentRef {
 }
 
 /// Launch states surfaced through `proxy_event` (protocol v2 §12.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LaunchState {
     Starting,

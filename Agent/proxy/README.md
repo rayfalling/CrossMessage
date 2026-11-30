@@ -55,6 +55,14 @@ systemd unit; it reconnects with exponential backoff. A `kicked`,
   `CM_SESSION_SECRET`. Nothing else is inherited.
 - `resume_argv` defines wake; `{session}` is the Hub-recorded session id.
   The proxy reuses the launch's recorded cwd, environment, and secret.
+- Launch records persist in `state_dir/launches.json` (default `config` next to
+  the executable, or the platform state directory when that is not writable).
+  A proxy restart keeps launches resumable; the file is restricted to the
+  current user (Unix 0600, Windows user-only ACL).
+- The create `cwd` must be canonical; the proxy rejects `.`/`..`, trailing
+  separators, or symlinked forms and reports the resolved path in the error.
+- The proxy config holds the `cmp_` token; on Unix it must be mode 0600 and is
+  tightened at startup.
 
 ## Wire frames
 

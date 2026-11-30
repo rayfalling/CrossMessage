@@ -370,6 +370,7 @@ dependencies = [
  "bytes",
  "chrono",
  "clap",
+ "crossmessage-secure-fs",
  "dashmap",
  "futures-util",
  "hex",
@@ -393,6 +394,10 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
 ]
+
+[[package]]
+name = "crossmessage-secure-fs"
+version = "0.1.0"
 
 [[package]]
 name = "crypto-common"

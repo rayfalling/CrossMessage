@@ -122,6 +122,7 @@ fn launch_identity(state: &AppState, raw: &str) -> Option<AuthIdentity> {
         .map(|launch| AuthIdentity {
             role: Role::Member,
             agent_id: launch.agent_id,
+            token_id: None,
             shared: false,
         })
 }

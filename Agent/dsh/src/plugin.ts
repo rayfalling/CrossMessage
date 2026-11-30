@@ -8,6 +8,7 @@
  */
 
 import { createHash, randomUUID } from "node:crypto";
+import { realpathSync } from "node:fs";
 import { hostname } from "node:os";
 import { HubClient, describeError } from "./client.js";
 import type { HubClientLike, HubClientOptions, Logger } from "./client.js";
@@ -586,8 +587,15 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
 
     const agent = context.agent as DshAgent;
     const headerCwd = agent?.session?.header?.cwd;
-    const sessionCwd =
+    const rawCwd =
       typeof headerCwd === "string" && headerCwd.length > 0 ? headerCwd : cwd;
+    let sessionCwd = rawCwd;
+    try {
+      // The Hub compares workspaces exactly; report the resolved path.
+      sessionCwd = realpathSync(rawCwd);
+    } catch {
+      // Keep the reported path if it cannot be resolved.
+    }
 
     // Protocol v2 §6.6: a teammate/subagent session is a member by lineage,
     // whatever role the profile token grants.

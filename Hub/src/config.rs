@@ -19,10 +19,21 @@ const MAX_TIMEOUT_MS: u128 = 86_400_000;
 const MAX_RETENTION_MS: u128 = 31_536_000_000;
 const BUDGET_HEADROOM: usize = 65_536;
 
+/// Persistent operator state lives next to the executable by default, in a
+/// `config` subdirectory.
+pub fn default_state_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("config")))
+        .unwrap_or_else(|| PathBuf::from("config"))
+}
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
     pub data_dir: PathBuf,
+    /// Directory for persistent operator state (launch records, admin secret).
+    pub state_dir: PathBuf,
     /// Source configuration file, used by the loopback reload endpoint.
     pub config_path: Option<PathBuf>,
     /// Trust policy: `shared` or `credential`.
@@ -49,6 +60,8 @@ pub struct Config {
     pub file_ttl: Duration,
     /// How long a cached `(agent_id, request_id)` send result is reusable.
     pub send_result_ttl: Duration,
+    /// Minimum interval between automatic creates from one token identity.
+    pub create_rate_limit: Duration,
 }
 
 impl Default for Config {
@@ -56,6 +69,7 @@ impl Default for Config {
         Self {
             bind: "127.0.0.1:8787".parse().expect("static address is valid"),
             data_dir: PathBuf::from("Hub/data"),
+            state_dir: default_state_dir(),
             config_path: None,
             trust: Trust::Shared,
             token: String::new(),
@@ -75,6 +89,7 @@ impl Default for Config {
             room_history_max: 10_000,
             file_ttl: Duration::from_millis(2_592_000_000),
             send_result_ttl: Duration::from_millis(600_000),
+            create_rate_limit: Duration::from_millis(300_000),
         }
     }
 }
@@ -109,6 +124,7 @@ struct FileConfig {
 struct ServerSection {
     bind: Option<String>,
     data_dir: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
 }
 
 /// Accepts the current `trust` key and the legacy `mode` key so an old config
@@ -140,6 +156,7 @@ struct LimitsSection {
     outbound_queue_bytes: Option<usize>,
     max_connections: Option<usize>,
     send_result_ttl_ms: Option<u64>,
+    create_rate_limit_ms: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -192,6 +209,9 @@ impl Config {
         if let Some(dir) = file.server.data_dir {
             self.data_dir = dir;
         }
+        if let Some(dir) = file.server.state_dir {
+            self.state_dir = dir;
+        }
         if let Some(trust) = file.auth.trust {
             self.trust = trust;
         } else if let Some(mode) = file.auth.mode {
@@ -236,6 +256,9 @@ impl Config {
         }
         if let Some(v) = file.limits.send_result_ttl_ms {
             self.send_result_ttl = Duration::from_millis(v);
+        }
+        if let Some(v) = file.limits.create_rate_limit_ms {
+            self.create_rate_limit = Duration::from_millis(v);
         }
         if let Some(v) = file.heartbeat.interval_ms {
             self.heartbeat_interval = Duration::from_millis(v);
@@ -425,8 +448,10 @@ impl Config {
 
     /// Convenience constructor used by integration tests and embedding.
     pub fn for_embedding(data_dir: PathBuf, token: impl Into<String>) -> Self {
+        let state_dir = data_dir.join("config");
         Self {
             data_dir,
+            state_dir,
             token: token.into(),
             ..Default::default()
         }
@@ -438,8 +463,10 @@ impl Config {
         pepper: impl Into<String>,
         tokens: Vec<TokenRecord>,
     ) -> Self {
+        let state_dir = data_dir.join("config");
         Self {
             data_dir,
+            state_dir,
             trust: Trust::Credential,
             pepper: pepper.into(),
             tokens,

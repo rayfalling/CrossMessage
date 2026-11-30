@@ -44,6 +44,7 @@ outbound_queue = 256             # frames buffered per connection
 outbound_queue_bytes = 8388608   # encoded bytes buffered per connection (>= max_message_bytes + 64 KiB)
 max_connections = 1024           # concurrent WebSocket connections
 send_result_ttl_ms = 600000      # reuse a cached positive send result for 10 minutes
+create_rate_limit_ms = 300000    # one automatic create per token identity per 5 minutes
 
 [heartbeat]
 interval_ms = 15000              # server sweep upper bound; actual = min(interval, 5 s, timeout/2)

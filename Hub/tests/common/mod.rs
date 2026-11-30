@@ -8,8 +8,8 @@ use crossmessage_hub::Hub;
 use crossmessage_hub::config::Config;
 use crossmessage_hub::error::ErrorCode;
 use crossmessage_hub::protocol::{
-    AgentInfo, AgentStatus, AgentSummary, ClientFrame, Codec, Envelope, Hello, HostRegistration,
-    IncomingMessage, PROTOCOL_VERSION, PROTOCOL_VERSION_V2, RoomAck, ServerFrame, To,
+    AgentInfo, AgentStatus, AgentSummary, ClientFrame, Codec, Envelope, Hello, IncomingMessage,
+    PROTOCOL_VERSION, PROTOCOL_VERSION_V2, RoomAck, ServerFrame, To,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::TcpStream;
@@ -248,7 +248,6 @@ pub async fn connect_to(
             token: token.to_string(),
             credential: String::new(),
             requested_role: None,
-            host: None,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
                 machine: machine.to_string(),
@@ -305,7 +304,6 @@ pub async fn connect_v2_session(
             token: token.to_string(),
             credential: String::new(),
             requested_role,
-            host: None,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
                 machine: machine.to_string(),
@@ -315,45 +313,6 @@ pub async fn connect_v2_session(
                 rooms: Vec::new(),
                 session: session.map(str::to_string),
                 session_secret: session_secret.map(str::to_string),
-                cwd: Some(format!("/tmp/{name}")),
-                ip: Some("10.0.0.1".to_string()),
-                port: Some(9000),
-                caps: vec!["file".to_string()],
-            },
-        },
-    )
-    .await
-}
-
-/// Connect as a legacy v2 host, registering launch templates.
-#[allow(clippy::too_many_arguments)]
-pub async fn connect_v2_host(
-    hub: &TestHub,
-    token: &str,
-    machine: &str,
-    harness: &str,
-    name: &str,
-    agent_id: Option<Uuid>,
-    host: Option<HostRegistration>,
-    codecs: &[&str],
-) -> anyhow::Result<(Client, ServerFrame)> {
-    connect_hello(
-        hub.addr,
-        Hello {
-            protocol: PROTOCOL_VERSION_V2,
-            token: token.to_string(),
-            credential: String::new(),
-            requested_role: None,
-            host,
-            codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
-            agent: AgentInfo {
-                machine: machine.to_string(),
-                harness: harness.to_string(),
-                name: name.to_string(),
-                id: agent_id,
-                rooms: Vec::new(),
-                session: None,
-                session_secret: None,
                 cwd: Some(format!("/tmp/{name}")),
                 ip: Some("10.0.0.1".to_string()),
                 port: Some(9000),

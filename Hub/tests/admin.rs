@@ -4,22 +4,27 @@ use common::{TestHub, connect, raw_hello_exchange, wait_offline};
 use crossmessage_hub::config::{Config, Overrides};
 use uuid::Uuid;
 
-fn config_text(data_dir: &str, token: &str) -> String {
+fn config_text(data_dir: &str, state_dir: &str, token: &str) -> String {
     format!(
-        "[server]\nbind = \"127.0.0.1:0\"\ndata_dir = {data_dir:?}\n\n[auth]\ntrust = \"shared\"\ntoken = {token:?}\n"
+        "[server]\nbind = \"127.0.0.1:0\"\ndata_dir = {data_dir:?}\nstate_dir = {state_dir:?}\n\n[auth]\ntrust = \"shared\"\ntoken = {token:?}\n"
     )
 }
 
 async fn start_with_file() -> anyhow::Result<(TestHub, std::path::PathBuf, std::path::PathBuf)> {
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("config");
     let data_dir_text = data_dir.display().to_string().replace('\\', "/");
+    let state_dir_text = state_dir.display().to_string().replace('\\', "/");
     let config_path = dir.path().join("hub.toml");
     let token = "admin-test-token-0123456789";
-    std::fs::write(&config_path, config_text(&data_dir_text, token))?;
+    std::fs::write(
+        &config_path,
+        config_text(&data_dir_text, &state_dir_text, token),
+    )?;
     let cfg = Config::load(Some(&config_path), Overrides::default())?;
     let hub = TestHub::start_config(cfg, dir).await;
-    Ok((hub, config_path, data_dir))
+    Ok((hub, config_path, state_dir))
 }
 
 fn checksum(bytes: &[u8]) -> String {
@@ -29,8 +34,8 @@ fn checksum(bytes: &[u8]) -> String {
 
 #[tokio::test]
 async fn admin_agents_lists_offline_bound_agents() -> anyhow::Result<()> {
-    let (hub, _config, data_dir) = start_with_file().await?;
-    let admin = std::fs::read_to_string(data_dir.join("admin.secret"))?;
+    let (hub, _config, state_dir) = start_with_file().await?;
+    let admin = std::fs::read_to_string(state_dir.join("admin.secret"))?;
     let (client, _) = connect(&hub, "m1", "cc", "offline", &["json"]).await?;
     let id = client.id;
     client.close().await?;
@@ -52,8 +57,8 @@ async fn admin_agents_lists_offline_bound_agents() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn reload_requires_the_matching_checksum() -> anyhow::Result<()> {
-    let (hub, config_path, data_dir) = start_with_file().await?;
-    let admin = std::fs::read_to_string(data_dir.join("admin.secret"))?;
+    let (hub, config_path, state_dir) = start_with_file().await?;
+    let admin = std::fs::read_to_string(state_dir.join("admin.secret"))?;
     let client = reqwest::Client::new();
     let bytes = std::fs::read(&config_path)?;
 
@@ -77,8 +82,8 @@ async fn reload_requires_the_matching_checksum() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn kick_disconnects_and_blocks_reconnect() -> anyhow::Result<()> {
-    let (hub, _config, data_dir) = start_with_file().await?;
-    let admin = std::fs::read_to_string(data_dir.join("admin.secret"))?;
+    let (hub, _config, state_dir) = start_with_file().await?;
+    let admin = std::fs::read_to_string(state_dir.join("admin.secret"))?;
     let (mut client, _) = connect(&hub, "m1", "cc", "kicked", &["json"]).await?;
 
     let response = reqwest::Client::new()
@@ -117,10 +122,12 @@ async fn revoking_a_role_token_disconnects_and_rejects_reconnect() -> anyhow::Re
     let token_id_text = token_id.to_string();
     let dir = tempfile::tempdir()?;
     let data_dir = dir.path().join("data");
+    let state_dir = dir.path().join("config");
     let data_dir_text = data_dir.display().to_string().replace('\\', "/");
+    let state_dir_text = state_dir.display().to_string().replace('\\', "/");
     let config_path = dir.path().join("hub.toml");
     let text = format!(
-        "[server]\nbind = \"127.0.0.1:0\"\ndata_dir = {data_dir_text:?}\n\n\
+        "[server]\nbind = \"127.0.0.1:0\"\ndata_dir = {data_dir_text:?}\nstate_dir = {state_dir_text:?}\n\n\
          [auth]\ntrust = \"credential\"\npepper = {pepper:?}\n\n\
          [[auth.tokens]]\nid = {token_id_text:?}\nrole = \"member\"\nhmac_sha256 = {hash:?}\nrevoked = false\n",
         hash = credential_hash(pepper, member)
@@ -128,7 +135,7 @@ async fn revoking_a_role_token_disconnects_and_rejects_reconnect() -> anyhow::Re
     std::fs::write(&config_path, &text)?;
     let cfg = Config::load(Some(&config_path), Overrides::default())?;
     let hub = TestHub::start_config(cfg, dir).await;
-    let admin = std::fs::read_to_string(data_dir.join("admin.secret"))?;
+    let admin = std::fs::read_to_string(state_dir.join("admin.secret"))?;
 
     let (mut client, _) = common::connect_v2_session(
         &hub,

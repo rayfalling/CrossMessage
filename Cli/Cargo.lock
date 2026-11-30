@@ -183,6 +183,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "clap",
+ "crossmessage-secure-fs",
  "hex",
  "hmac",
  "rand 0.9.5",
@@ -217,6 +218,10 @@ checksum = "5ca28b0ae3115b884660db4118d803791fd6756b6e88f39c0f3f7859060d7566"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "crossmessage-secure-fs"
+version = "0.1.0"
 
 [[package]]
 name = "crypto-common"

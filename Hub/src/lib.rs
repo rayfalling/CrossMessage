@@ -8,7 +8,6 @@ pub mod auth;
 pub mod config;
 pub mod error;
 pub mod files;
-pub mod host;
 pub mod http;
 pub mod net;
 pub mod protocol;
@@ -31,7 +30,6 @@ use uuid::Uuid;
 
 use crate::auth::AuthState;
 use crate::config::Config;
-use crate::host::{HostConnection, LaunchRecord};
 use crate::proxy::ProxyRegistry;
 use crate::registry::Registry;
 use crate::rooms::Rooms;
@@ -49,16 +47,14 @@ pub struct AppState {
     pub identity_gate: tokio::sync::Mutex<()>,
     /// Global cap on concurrent WebSocket connections.
     pub connections: Arc<tokio::sync::Semaphore>,
-    /// Online remote-host daemons and their launch templates (legacy).
-    pub hosts: DashMap<Uuid, HostConnection>,
-    /// Launch records, keyed by launch id (legacy host plane).
-    pub launches: DashMap<Uuid, LaunchRecord>,
     /// Live authentication state; swapped by the loopback reload endpoint.
     pub auth: Arc<std::sync::RwLock<AuthState>>,
     /// Machine proxies and per-launch records (v2 revision).
     pub proxies: Arc<ProxyRegistry>,
     /// Operator kick blocks, keyed by address and by agent id string.
     pub kicks: DashMap<String, ()>,
+    /// Last automatic create time per caller token identity.
+    pub create_limits: DashMap<String, i64>,
     /// Connection -> (agent id, authenticating token id) for revoke sweeps.
     pub auth_conns: DashMap<Uuid, (Uuid, Option<Uuid>)>,
     /// Loopback operator secret used by `cmctl`.
@@ -124,8 +120,9 @@ impl Hub {
 
         let started_at = Instant::now();
         let max_connections = cfg.max_connections;
-        let admin_secret = load_or_create_admin_secret(&cfg.data_dir)?;
+        let admin_secret = load_or_create_admin_secret(&cfg.state_dir)?;
         let kicks = load_kicks(&cfg.data_dir)?;
+        let proxies = ProxyRegistry::open(cfg.state_dir.clone())?;
         let auth = Arc::new(std::sync::RwLock::new(AuthState::from_parts(
             cfg.trust,
             cfg.token.clone(),
@@ -141,11 +138,10 @@ impl Hub {
             identities,
             identity_gate: tokio::sync::Mutex::new(()),
             connections: Arc::new(tokio::sync::Semaphore::new(max_connections)),
-            hosts: DashMap::new(),
-            launches: DashMap::new(),
             auth,
-            proxies: Arc::new(ProxyRegistry::new()),
+            proxies: Arc::new(proxies),
             kicks,
+            create_limits: DashMap::new(),
             auth_conns: DashMap::new(),
             admin_secret,
             shutdown: CancellationToken::new(),
@@ -209,16 +205,14 @@ fn load_or_create_admin_secret(data_dir: &std::path::Path) -> anyhow::Result<Str
     let secret = crate::auth::new_token("adm_");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
     let mut file = options
         .open(&path)
         .with_context(|| format!("opening {}", path.display()))?;
     file.write_all(secret.as_bytes())?;
     file.write_all(b"\n")?;
     file.sync_all()?;
+    drop(file);
+    crossmessage_secure_fs::secure_file(&path)
+        .with_context(|| format!("securing {}", path.display()))?;
     Ok(secret)
 }

@@ -25,16 +25,10 @@ pub enum ErrorCode {
     WorkspaceConflict,
     ProxyOffline,
     HarnessUnsupported,
-    CredentialMismatch,
-    CredentialExpired,
-    CredentialRevoked,
-    CredentialExists,
-    NotAuthorized,
     NameTaken,
     AgentOnline,
     AlreadyOnline,
     RequestIdReused,
-    HostOffline,
     Internal,
 }
 
@@ -59,16 +53,10 @@ impl ErrorCode {
             ErrorCode::WorkspaceConflict => "workspace_conflict",
             ErrorCode::ProxyOffline => "proxy_offline",
             ErrorCode::HarnessUnsupported => "harness_unsupported",
-            ErrorCode::CredentialMismatch => "credential_mismatch",
-            ErrorCode::CredentialExpired => "credential_expired",
-            ErrorCode::CredentialRevoked => "credential_revoked",
-            ErrorCode::CredentialExists => "credential_exists",
-            ErrorCode::NotAuthorized => "not_authorized",
             ErrorCode::NameTaken => "name_taken",
             ErrorCode::AgentOnline => "agent_online",
             ErrorCode::AlreadyOnline => "already_online",
             ErrorCode::RequestIdReused => "request_id_reused",
-            ErrorCode::HostOffline => "host_offline",
             ErrorCode::Internal => "internal",
         }
     }
@@ -112,24 +100,12 @@ pub enum HubError {
     ProxyOffline,
     #[error("harness is not supported by this proxy")]
     HarnessUnsupported,
-    #[error("credential does not match the claimed identity")]
-    CredentialMismatch,
-    #[error("credential expired")]
-    CredentialExpired,
-    #[error("credential revoked")]
-    CredentialRevoked,
-    #[error("credential already exists")]
-    CredentialExists,
-    #[error("not authorized")]
-    NotAuthorized,
     #[error("name already taken: {0}")]
     NameTaken(String),
     #[error("agent is online")]
     AgentOnline,
     #[error("agent is already online")]
     AlreadyOnline,
-    #[error("host is offline")]
-    HostOffline,
     #[error("internal error: {0}")]
     Internal(String),
 }
@@ -159,15 +135,9 @@ impl HubError {
             HubError::WorkspaceConflict => ErrorCode::WorkspaceConflict,
             HubError::ProxyOffline => ErrorCode::ProxyOffline,
             HubError::HarnessUnsupported => ErrorCode::HarnessUnsupported,
-            HubError::CredentialMismatch => ErrorCode::CredentialMismatch,
-            HubError::CredentialExpired => ErrorCode::CredentialExpired,
-            HubError::CredentialRevoked => ErrorCode::CredentialRevoked,
-            HubError::CredentialExists => ErrorCode::CredentialExists,
-            HubError::NotAuthorized => ErrorCode::NotAuthorized,
             HubError::NameTaken(_) => ErrorCode::NameTaken,
             HubError::AgentOnline => ErrorCode::AgentOnline,
             HubError::AlreadyOnline => ErrorCode::AlreadyOnline,
-            HubError::HostOffline => ErrorCode::HostOffline,
             HubError::Internal(_) => ErrorCode::Internal,
         }
     }
@@ -184,13 +154,7 @@ impl HubError {
     pub fn http_status(&self) -> u16 {
         match self {
             HubError::Unauthorized => 401,
-            HubError::CredentialMismatch
-            | HubError::CredentialExpired
-            | HubError::CredentialRevoked => 401,
-            HubError::NotAuthorized => 403,
-            HubError::CredentialExists => 409,
             HubError::NameTaken(_) | HubError::AgentOnline | HubError::AlreadyOnline => 409,
-            HubError::HostOffline => 409,
             HubError::TooLarge => 413,
             HubError::RateLimited => 503,
             HubError::UnknownAgent(_) | HubError::NotJoined(_) => 404,

@@ -19,6 +19,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use serde::{Deserialize, Serialize};
+
 use crate::config::{ConfigMode, HarnessConfig, ProxySection, has_control, validate_component};
 use crate::frames::{
     AgentRef, CommandKind, HarnessAnnouncement, LaunchState, ProxyCommand, ProxyEvent, ProxyResult,
@@ -35,6 +37,9 @@ pub struct Runtime {
     harnesses: HashMap<String, HarnessConfig>,
     outbound: StdMutex<Option<mpsc::UnboundedSender<String>>>,
     table: StdMutex<LaunchTable>,
+    /// Persistent launch file (`<state_dir>/launches.json`).
+    state_path: Option<PathBuf>,
+    persist_lock: StdMutex<()>,
 }
 
 struct LaunchTable {
@@ -58,6 +63,61 @@ struct LaunchRecord {
     stop: Option<CancellationToken>,
     /// The per-launch MCP config written for this launch, if any.
     mcp_config: Option<PathBuf>,
+}
+
+/// Serializable launch state. The live `CancellationToken` and the generated
+/// MCP config path are process-local and rebuilt on resume.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedLaunch {
+    launch_id: String,
+    harness: String,
+    cwd: PathBuf,
+    env: Vec<(String, String)>,
+    agent: AgentRef,
+    rooms: Vec<String>,
+    state: LaunchState,
+    pid: Option<u32>,
+    started_at: Option<i64>,
+}
+
+impl From<&LaunchRecord> for PersistedLaunch {
+    fn from(record: &LaunchRecord) -> Self {
+        Self {
+            launch_id: record.launch_id.clone(),
+            harness: record.harness.clone(),
+            cwd: record.cwd.clone(),
+            env: record.env.clone(),
+            agent: record.agent.clone(),
+            rooms: record.rooms.clone(),
+            state: record.state,
+            pid: record.pid,
+            started_at: record.started_at,
+        }
+    }
+}
+
+impl PersistedLaunch {
+    fn into_record(mut self) -> LaunchRecord {
+        if self.state.is_active() {
+            // The previous proxy process owned the child; it can no longer
+            // monitor it. Mark it resumable instead of reporting a live slot.
+            self.state = LaunchState::Stopped;
+            self.pid = None;
+        }
+        LaunchRecord {
+            launch_id: self.launch_id,
+            harness: self.harness,
+            cwd: self.cwd,
+            env: self.env,
+            agent: self.agent,
+            rooms: self.rooms,
+            state: self.state,
+            pid: self.pid,
+            started_at: self.started_at,
+            stop: None,
+            mcp_config: None,
+        }
+    }
 }
 
 impl LaunchTable {
@@ -116,6 +176,7 @@ struct LaunchPlan {
 }
 
 impl Runtime {
+    #[cfg(test)]
     pub fn new(config: ProxySection, harnesses: HashMap<String, HarnessConfig>) -> Self {
         Self {
             config,
@@ -125,7 +186,98 @@ impl Runtime {
                 launches: HashMap::new(),
                 active: 0,
             }),
+            state_path: None,
+            persist_lock: StdMutex::new(()),
         }
+    }
+
+    /// Open the runtime and restore persisted launch records. Active records
+    /// from the previous process are marked `Stopped` so they remain resumable.
+    pub fn open(
+        config: ProxySection,
+        harnesses: HashMap<String, HarnessConfig>,
+        state_dir: PathBuf,
+    ) -> Result<Self, String> {
+        std::fs::create_dir_all(&state_dir)
+            .map_err(|err| format!("creating state dir {}: {err}", state_dir.display()))?;
+        let state_path = state_dir.join("launches.json");
+        let runtime = Self {
+            config,
+            harnesses,
+            outbound: StdMutex::new(None),
+            table: StdMutex::new(LaunchTable {
+                launches: HashMap::new(),
+                active: 0,
+            }),
+            state_path: Some(state_path.clone()),
+            persist_lock: StdMutex::new(()),
+        };
+        if let Ok(bytes) = std::fs::read(&state_path) {
+            match serde_json::from_slice::<Vec<PersistedLaunch>>(&bytes) {
+                Ok(records) => {
+                    let mut table = runtime.table();
+                    for record in records {
+                        let record = record.into_record();
+                        table.launches.insert(record.launch_id.clone(), record);
+                    }
+                    table.prune(runtime.config.max_launch_records);
+                }
+                Err(err) => {
+                    eprintln!(
+                        "cm-proxy: failed to parse {}: {err}; starting with no launches",
+                        state_path.display()
+                    );
+                }
+            }
+        }
+        runtime.persist();
+        Ok(runtime)
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let Ok(_guard) = self.persist_lock.lock() else {
+            return;
+        };
+        let records: Vec<PersistedLaunch> = self
+            .table()
+            .launches
+            .values()
+            .map(PersistedLaunch::from)
+            .collect();
+        let Ok(bytes) = serde_json::to_vec_pretty(&records) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&tmp, &bytes)?;
+            crossmessage_secure_fs::secure_file(&tmp)?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            eprintln!("cm-proxy: failed to persist launches: {err}");
+        }
+    }
+
+    /// Events describing the restored records, sent after every welcome so a
+    /// Hub that restarted knows which launches are resumable.
+    pub fn startup_events(&self) -> Vec<ProxyEvent> {
+        self.table()
+            .launches
+            .values()
+            .map(|record| {
+                let mut event = ProxyEvent::new(&record.launch_id, record.state);
+                event.pid = record.pid;
+                event.started_at = record.started_at;
+                event
+            })
+            .collect()
     }
 
     pub fn config(&self) -> &ProxySection {
@@ -464,6 +616,7 @@ impl Runtime {
                 record.started_at = Some(started_at);
             }
         }
+        self.persist();
         let mut event = ProxyEvent::new(&plan.launch_id, LaunchState::Running);
         event.pid = pid;
         event.started_at = Some(started_at);
@@ -519,6 +672,8 @@ impl Runtime {
         table.active += 1;
         table.launches.insert(record.launch_id.clone(), record);
         table.prune(self.config.max_launch_records);
+        drop(table);
+        self.persist();
         Ok(token)
     }
 
@@ -539,6 +694,7 @@ impl Runtime {
             config_path
         };
         remove_mcp_config(&config_path);
+        self.persist();
         let mut event = ProxyEvent::new(launch_id, state);
         event.message = Some(message.to_string());
         self.send(&event);
@@ -612,6 +768,15 @@ impl Runtime {
             )
         })?;
         let canonical = simplify_path(canonical);
+        if requested.is_some() && !same_path(&simplify_path(path), &canonical) {
+            return Err(Reject::new(
+                "invalid_cwd",
+                format!(
+                    "cwd must be canonical; use the resolved path {}",
+                    canonical.display()
+                ),
+            ));
+        }
         let metadata = std::fs::metadata(&canonical).map_err(|err| {
             Reject::new(
                 "invalid_cwd",
@@ -708,6 +873,17 @@ fn simplify_path(path: PathBuf) -> PathBuf {
 #[cfg(not(windows))]
 fn simplify_path(path: PathBuf) -> PathBuf {
     path
+}
+
+#[cfg(windows)]
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a.to_string_lossy()
+        .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(not(windows))]
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
 }
 
 fn build_env(
@@ -942,6 +1118,7 @@ async fn monitor(
         config_path
     };
     remove_mcp_config(&config_path);
+    runtime.persist();
 
     tracing::info!(
         launch_id = %launch_id,
@@ -1040,6 +1217,7 @@ mod tests {
             stop_grace_ms: 100,
             log_dir: None,
             max_log_bytes: 1024,
+            state_dir: None,
         }
     }
 
@@ -1347,6 +1525,19 @@ mod tests {
         assert_eq!(plan.argv, vec!["-n", "1"]);
     }
 
+    #[test]
+    fn rejects_a_non_canonical_cwd() {
+        let runtime = runtime(4, 4);
+        let mut command = create_command();
+        command.cwd = Some(format!(
+            "{}{}.",
+            std::env::temp_dir().display(),
+            std::path::MAIN_SEPARATOR
+        ));
+        let reject = runtime.prepare_create(&command).err().expect("reject");
+        assert_eq!(reject.code, "invalid_cwd");
+    }
+
     #[cfg(windows)]
     #[test]
     fn strips_windows_verbatim_prefix() {
@@ -1358,5 +1549,26 @@ mod tests {
             simplify_path(PathBuf::from(r"\\?\UNC\server\share")),
             PathBuf::from(r"\\server\share")
         );
+    }
+    #[test]
+    fn launches_survive_a_runtime_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let harnesses = HashMap::from([("claude-code".to_string(), harness("claude-code", 2))]);
+        {
+            let runtime =
+                Runtime::open(proxy_section(), harnesses.clone(), dir.path().to_path_buf())
+                    .expect("open");
+            let mut record = record("saved");
+            record.state = LaunchState::Running;
+            record.pid = Some(42);
+            runtime.table().launches.insert("saved".to_string(), record);
+            runtime.persist();
+        }
+        let runtime =
+            Runtime::open(proxy_section(), harnesses, dir.path().to_path_buf()).expect("reopen");
+        let table = runtime.table();
+        let restored = table.launches.get("saved").expect("restored");
+        assert_eq!(restored.state, LaunchState::Stopped);
+        assert!(restored.stop.is_none());
     }
 }

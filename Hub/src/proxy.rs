@@ -1,6 +1,8 @@
 //! Machine proxies (`cm-proxy`) and per-launch records for the v2 revision.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex as StdMutex;
 
 use axum::extract::ws::Message;
 use dashmap::DashMap;
@@ -36,6 +38,15 @@ pub enum Lifecycle {
     Failed,
     Stopped,
     Unreachable,
+}
+
+impl Lifecycle {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Lifecycle::Exited | Lifecycle::Failed | Lifecycle::Stopped | Lifecycle::Unreachable
+        )
+    }
 }
 
 /// Frames sent by `cm-proxy` on `/ws/proxy`.
@@ -132,7 +143,7 @@ impl ProxyConnection {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LaunchRecord {
     pub launch_id: Uuid,
     pub proxy_id: Uuid,
@@ -146,18 +157,33 @@ pub struct LaunchRecord {
     /// HMAC of the Hub-issued child token; the raw value only ever reaches the
     /// proxy and the child's generated configuration.
     pub token_hash: String,
-    #[serde(skip_serializing)]
     pub session_secret: String,
     pub session: Option<String>,
     pub created_at: i64,
     pub state: Lifecycle,
 }
 
-#[derive(Default)]
+impl LaunchRecord {
+    /// A launch record for the CLI: never expose the session secret.
+    pub fn public_json(&self) -> serde_json::Value {
+        let mut value = serde_json::to_value(self).unwrap_or(serde_json::Value::Null);
+        if let Some(object) = value.as_object_mut() {
+            object.remove("session_secret");
+        }
+        value
+    }
+}
+
 pub struct ProxyRegistry {
     connections: DashMap<Uuid, ProxyConnection>,
     launches: DashMap<Uuid, LaunchRecord>,
+    /// Persistent launch file (`<state_dir>/launches.json`), when enabled.
+    state_path: Option<PathBuf>,
+    persist_lock: StdMutex<()>,
 }
+
+/// Terminal launches older than this are dropped on load/save.
+const TERMINAL_LAUNCH_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 /// `(wakeable, host address)` for lookup. A launch is wakeable while it has a
 /// recorded session and its proxy is online.
@@ -177,9 +203,82 @@ pub fn wake_metadata(registry: &ProxyRegistry, agent_id: Uuid) -> (bool, Option<
     }
 }
 
+impl Default for ProxyRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProxyRegistry {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            connections: DashMap::new(),
+            launches: DashMap::new(),
+            state_path: None,
+            persist_lock: StdMutex::new(()),
+        }
+    }
+
+    /// Open the registry and restore persisted launches from
+    /// `<state_dir>/launches.json`.
+    pub fn open(state_dir: PathBuf) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(&state_dir)
+            .map_err(|err| anyhow::anyhow!("creating state dir {}: {err}", state_dir.display()))?;
+        let state_path = state_dir.join("launches.json");
+        let registry = Self {
+            connections: DashMap::new(),
+            launches: DashMap::new(),
+            state_path: Some(state_path.clone()),
+            persist_lock: StdMutex::new(()),
+        };
+        if let Ok(bytes) = std::fs::read(&state_path) {
+            match serde_json::from_slice::<Vec<LaunchRecord>>(&bytes) {
+                Ok(records) => {
+                    let now = crate::util::now_ms();
+                    for record in records {
+                        if !record.state.is_terminal()
+                            || now - record.created_at < TERMINAL_LAUNCH_TTL_MS
+                        {
+                            registry.launches.insert(record.launch_id, record);
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::error!(
+                        %err,
+                        path = %state_path.display(),
+                        "failed to parse persisted launches; starting empty"
+                    );
+                }
+            }
+        }
+        Ok(registry)
+    }
+
+    fn persist(&self) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        let Ok(_guard) = self.persist_lock.lock() else {
+            return;
+        };
+        let launches: Vec<LaunchRecord> = self.launches.iter().map(|entry| entry.clone()).collect();
+        let Ok(bytes) = serde_json::to_vec_pretty(&launches) else {
+            return;
+        };
+        let tmp = path.with_extension("json.tmp");
+        let result = (|| -> std::io::Result<()> {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&tmp, &bytes)?;
+            crossmessage_secure_fs::secure_file(&tmp)?;
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            tracing::warn!(%err, path = %path.display(), "failed to persist launches");
+        }
     }
 
     pub fn insert_proxy(&self, connection: ProxyConnection) {
@@ -204,6 +303,7 @@ impl ProxyRegistry {
             }
         }
         self.connections.insert(connection.proxy_id, connection);
+        self.persist();
     }
 
     /// Remove a proxy only if the disconnecting connection still owns the
@@ -224,6 +324,9 @@ impl ProxyRegistry {
                     launch.state = Lifecycle::Unreachable;
                 }
             }
+        }
+        if removed {
+            self.persist();
         }
         removed
     }
@@ -251,6 +354,7 @@ impl ProxyRegistry {
 
     pub fn insert_launch(&self, launch: LaunchRecord) {
         self.launches.insert(launch.launch_id, launch);
+        self.persist();
     }
 
     pub fn get_launch(&self, launch_id: Uuid) -> Option<LaunchRecord> {
@@ -258,7 +362,11 @@ impl ProxyRegistry {
     }
 
     pub fn remove_launch(&self, launch_id: Uuid) -> Option<LaunchRecord> {
-        self.launches.remove(&launch_id).map(|(_, launch)| launch)
+        let removed = self.launches.remove(&launch_id).map(|(_, launch)| launch);
+        if removed.is_some() {
+            self.persist();
+        }
+        removed
     }
 
     /// Drop every launch owned by an agent (used by release).
@@ -272,11 +380,14 @@ impl ProxyRegistry {
         for id in ids {
             self.launches.remove(&id);
         }
+        self.persist();
     }
 
     pub fn update_launch_state(&self, launch_id: Uuid, state: Lifecycle) {
         if let Some(mut launch) = self.launches.get_mut(&launch_id) {
             launch.state = state;
+            drop(launch);
+            self.persist();
         }
     }
 
@@ -289,11 +400,14 @@ impl ProxyRegistry {
                 launch.name = name.to_string();
             }
         }
+        self.persist();
     }
 
     pub fn update_launch_token(&self, launch_id: Uuid, token_hash: String) -> bool {
         if let Some(mut launch) = self.launches.get_mut(&launch_id) {
             launch.token_hash = token_hash;
+            drop(launch);
+            self.persist();
             true
         } else {
             false
@@ -312,16 +426,21 @@ impl ProxyRegistry {
     /// pending launch was claimed. The child's session reference is recorded so
     /// a later wake can resume it.
     pub fn link_token(&self, token_hash: &str, agent_id: Uuid, session: Option<&str>) -> bool {
+        let mut claimed = false;
         for mut launch in self.launches.iter_mut() {
             if launch.agent_id.is_none() && launch.token_hash == token_hash {
                 launch.agent_id = Some(agent_id);
                 if launch.session.is_none() {
                     launch.session = session.map(str::to_string);
                 }
-                return true;
+                claimed = true;
+                break;
             }
         }
-        false
+        if claimed {
+            self.persist();
+        }
+        claimed
     }
 
     pub fn launch_for_token_hash(&self, token_hash: &str) -> Option<LaunchRecord> {
@@ -340,5 +459,44 @@ impl ProxyRegistry {
             .iter()
             .map(|entry| entry.value().clone())
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn launch(id: Uuid) -> LaunchRecord {
+        LaunchRecord {
+            launch_id: id,
+            proxy_id: Uuid::now_v7(),
+            agent_id: Some(Uuid::now_v7()),
+            machine: "m1".to_string(),
+            harness: "claude-code".to_string(),
+            name: "job".to_string(),
+            cwd: "/tmp/job".to_string(),
+            room: None,
+            rooms: Vec::new(),
+            token_hash: "a".repeat(64),
+            session_secret: "secret".to_string(),
+            session: Some("session-1".to_string()),
+            created_at: crate::util::now_ms(),
+            state: Lifecycle::Stopped,
+        }
+    }
+
+    #[test]
+    fn launches_survive_a_registry_reopen() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let id = Uuid::now_v7();
+        {
+            let registry = ProxyRegistry::open(dir.path().to_path_buf()).expect("open");
+            registry.insert_launch(launch(id));
+        }
+        let registry = ProxyRegistry::open(dir.path().to_path_buf()).expect("reopen");
+        let restored = registry.get_launch(id).expect("restored launch");
+        assert_eq!(restored.session.as_deref(), Some("session-1"));
+        let public = restored.public_json();
+        assert!(public.get("session_secret").is_none());
     }
 }

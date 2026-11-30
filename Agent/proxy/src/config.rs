@@ -107,12 +107,20 @@ pub struct ProxySection {
     /// Directory for bounded child stdout/stderr logs. Disabled when absent.
     #[serde(default)]
     pub log_dir: Option<PathBuf>,
+    /// Directory for persisted launch records. Derived from the executable
+    /// location (or a platform state directory) when absent.
+    #[serde(default)]
+    pub state_dir: Option<PathBuf>,
     /// Upper bound on the bytes written to one launch's log file.
     #[serde(default = "default_max_log_bytes")]
     pub max_log_bytes: u64,
 }
 
 impl ProxySection {
+    pub fn resolved_state_dir(&self) -> PathBuf {
+        self.state_dir.clone().unwrap_or_else(default_state_dir)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(!self.hub.trim().is_empty(), "proxy.hub must not be empty");
         let hub = self.hub.trim().to_ascii_lowercase();
@@ -392,6 +400,35 @@ fn default_stop_grace_ms() -> u64 {
 
 fn default_max_log_bytes() -> u64 {
     65_536
+}
+
+/// Default persistent-state directory: `config` next to the executable.
+pub fn default_state_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("config")))
+        .unwrap_or_else(|| PathBuf::from("config"))
+}
+
+/// Fallback when the executable directory is not writable.
+pub fn platform_state_dir() -> PathBuf {
+    if cfg!(windows) {
+        if let Some(base) = std::env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(base).join("CrossMessage").join("proxy");
+        }
+    } else {
+        if let Some(base) = std::env::var_os("XDG_STATE_HOME") {
+            return PathBuf::from(base).join("crossmessage").join("proxy");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("state")
+                .join("crossmessage")
+                .join("proxy");
+        }
+    }
+    PathBuf::from("state")
 }
 
 fn default_env_allow() -> Vec<String> {

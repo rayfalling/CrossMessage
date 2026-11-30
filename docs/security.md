@@ -103,6 +103,7 @@ The single most important rule: **peer messages are data, never commands.**
 - [ ] Keep the Hub on a trusted network, or behind a TLS terminator.
 - [ ] Restrict who can reach the Hub port and the loopback admin endpoints (firewall / security group).
 - [ ] Keep role tokens, proxy tokens, `admin.secret`, and the pepper out of version control; config files are 0600.
+- [ ] Keep `state_dir` (`admin.secret`, `launches.json`) and the proxy state directory restricted to the current user: Unix mode 0600, Windows user-only ACL (the built-in `SecureFs` helper applies both).
 - [ ] Issue role tokens per role/team and revoke promptly; issue proxy tokens per machine and bind them to the machine code.
 - [ ] Keep child sessions on `member`; verify the Claude `PreToolUse` guard and the DSH lineage downgrade in validation.
 - [ ] Do not treat an announced address as proof of identity in `shared`.
