@@ -539,15 +539,6 @@ test("a teammate/subagent session is a member and cannot create or wake", async 
   const childAgents: DshAgent[] = [
     {
       session: {
-        header: {
-          id: "child-parent",
-          cwd: process.cwd(),
-          parentSession: "parent-session",
-        },
-      },
-    },
-    {
-      session: {
         header: { id: "child-origin", cwd: process.cwd(), origin: "subagent" },
       },
     },
@@ -589,6 +580,40 @@ test("a teammate/subagent session is a member and cannot create or wake", async 
     assert.match(woken, /not_leader/);
     assert.equal(client.woken.length, 0);
   }
+});
+
+test("an ordinary conversation fork keeps leader capability", async () => {
+  const { hooks, tools, getClient } = setup();
+  const forkAgent: DshAgent = {
+    session: {
+      header: {
+        id: "fork-session",
+        cwd: process.cwd(),
+        parentSession: "parent-session",
+        isSeeded: true,
+        delegationDepth: 0,
+      },
+    },
+  };
+  (hookOf(hooks, "agent/session-start").handler as SessionStartHook)({
+    agent: forkAgent,
+  });
+  const client = getClient();
+  assert.notEqual(client.options.requestedRole, "member");
+
+  const whoami = await toolNamed(tools, "cm_whoami").execute(
+    {},
+    { agent: forkAgent },
+  );
+  assert.match(whoami, /^role: leader$/m);
+  assert.match(whoami, /^child_session: false$/m);
+
+  const created = await toolNamed(tools, "cm_create").execute(
+    { machine: "m", harness: "dsh", cwd: "/work", prompt: "hi" },
+    { agent: forkAgent },
+  );
+  assert.doesNotMatch(created, /not_leader/);
+  assert.equal(client.created.length, 1);
 });
 
 test("a leader session can create and wake sessions", async () => {

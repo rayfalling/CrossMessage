@@ -115,7 +115,7 @@ export interface AgentState {
   role: Role;
   /** Locally requested role; `member` caps whatever the Hub sends. */
   requestedRole: Role | null;
-  /** True for a teammate/subagent session (`parentSession`/`origin`/depth). */
+  /** True for a teammate/subagent session (`origin: "subagent"` / depth). */
   child: boolean;
   /** Headless binding proof, when one was configured or issued. */
   sessionSecret: string | null;

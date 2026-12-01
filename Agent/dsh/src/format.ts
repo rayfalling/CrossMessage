@@ -22,14 +22,17 @@ import type {
 // ---------------------------------------------------------------------------
 
 /**
- * True for a DSH teammate/subagent session: the log header carries a
- * `parentSession`, `origin: "subagent"`, or `delegationDepth > 0`.
+ * True for a DSH teammate/subagent session: the log header carries
+ * `origin: "subagent"` or `delegationDepth > 0`.
+ *
+ * `parentSession` alone is not a child signal. DSH records ordinary
+ * conversation forks (editing a message and branching) with `parentSession`,
+ * `isSeeded: true`, and `delegationDepth: 0` but no `origin`; those are
+ * independent leader-capable sessions, not subagents.
  */
 export function isChildSessionHeader(header: unknown): boolean {
   if (!header || typeof header !== "object") return false;
   const record = header as Record<string, unknown>;
-  const parent = record.parentSession;
-  if (typeof parent === "string" && parent.trim().length > 0) return true;
   if (record.origin === "subagent") return true;
   const depth = record.delegationDepth;
   return typeof depth === "number" && Number.isFinite(depth) && depth > 0;
