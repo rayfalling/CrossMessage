@@ -665,6 +665,10 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           type: "string",
           description: 'Optional comma-separated room names to join (e.g. "build,ops").',
         },
+        model: {
+          type: "string",
+          description: "Optional model name for the new session (e.g. claude-opus-5-5-hc-yd[1m]).",
+        },
       },
       ["machine", "harness", "cwd", "prompt"],
       async (args, exec) => {
@@ -677,12 +681,14 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
               .map((room) => room.trim())
               .filter((room) => room.length > 0)
           : undefined;
+        const model = optionalText(args, "model") ?? undefined;
         const result = await state.client.create({
           machine: requiredArg(args, "machine"),
           harness: requiredArg(args, "harness"),
           cwd: requiredArg(args, "cwd"),
           prompt: requiredArg(args, "prompt"),
           rooms,
+          ...(model ? { model } : {}),
         });
         return (
           `Requested session creation on ${requiredArg(args, "machine")} ` +
@@ -705,13 +711,19 @@ function buildToolSpecs(runtime: ToolRuntimeContext): DshToolSpec[] {
           description:
             "machine/harness/name, a short name resolved through lookup, or id:<uuid>.",
         },
+        prompt: {
+          type: "string",
+          description:
+            "Optional prompt for the woken session (defaults to continuing pending work or waiting for input).",
+        },
       },
       ["address_or_id"],
       async (args, exec) => {
         const state = requireConnected(stateFor(runtime, exec));
         requireLeader(state, exec, "wake an agent");
         const target = requiredArg(args, "address_or_id");
-        const result = await state.client.wake(target);
+        const prompt = optionalText(args, "prompt") ?? undefined;
+        const result = await state.client.wake(target, prompt);
         return `Requested wake for ${target}. ${JSON.stringify(result)}`;
       },
     ),

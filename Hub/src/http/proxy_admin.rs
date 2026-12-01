@@ -23,6 +23,8 @@ pub struct CreateRequest {
     pub cwd: String,
     pub prompt: String,
     #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
     pub params: HashMap<String, String>,
     #[serde(default)]
     pub rooms: Vec<String>,
@@ -141,6 +143,21 @@ pub async fn create(
     };
     state.proxies.insert_launch(launch);
 
+    let mut params = request.params.clone();
+    if let Some(raw_model) = request.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_model.len() > 128
+            || raw_model.starts_with('-')
+            || raw_model.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return error_response(&HubError::InvalidFrame(
+                "model must be 1..=128 non-whitespace characters and not start with '-'".to_string(),
+            ));
+        }
+        params
+            .entry("model".to_string())
+            .or_insert_with(|| raw_model.to_string());
+    }
+
     let frame = HubProxyFrame::ProxyCmd {
         request_id,
         command: "create".to_string(),
@@ -149,7 +166,7 @@ pub async fn create(
         template: None,
         cwd: Some(request.cwd.clone()),
         prompt: Some(request.prompt.clone()),
-        params: request.params.clone(),
+        params,
         rooms: rooms.clone(),
         room: request.room.clone(),
         token: Some(child_token),
@@ -215,10 +232,22 @@ pub async fn stop(
     Json(serde_json::json!({"stopping": true, "launch_id": launch_id})).into_response()
 }
 
+/// Default prompt sent on `wake` when the caller does not provide one.
+/// Instructs the resumed agent to check for pending work and wait for user
+/// input instead of exiting when previous tasks are already complete.
+pub const DEFAULT_WAKE_PROMPT: &str = "You have been woken up. Check your CrossMessage inbox (cm_inbox) and continue any unfinished tasks. If all previous tasks are complete and there are no pending messages, do not exit; report that you are ready and wait for user input or new instructions.";
+
+#[derive(Debug, Default, Deserialize)]
+pub struct WakeRequest {
+    #[serde(default)]
+    pub prompt: Option<String>,
+}
+
 pub async fn wake(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(agent_id): Path<Uuid>,
+    body: Option<Json<WakeRequest>>,
 ) -> Response {
     if let Err(err) = require_leader(&state, &headers).await {
         return error_response(&err);
@@ -264,6 +293,11 @@ pub async fn wake(
     {
         return error_response(&HubError::NotWakeable);
     }
+    let wake_prompt = body
+        .and_then(|Json(req)| req.prompt)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_WAKE_PROMPT.to_string());
     let frame = HubProxyFrame::ProxyCmd {
         request_id: Uuid::now_v7(),
         command: "wake".to_string(),
@@ -271,7 +305,7 @@ pub async fn wake(
         harness: Some(agent.harness.clone()),
         template: None,
         cwd: Some(launch.cwd.clone()),
-        prompt: None,
+        prompt: Some(wake_prompt),
         params: HashMap::new(),
         rooms: launch.rooms.clone(),
         room: launch.room.clone(),

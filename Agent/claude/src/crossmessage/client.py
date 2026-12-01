@@ -1165,6 +1165,7 @@ class HubClient:
         prompt: str,
         rooms: list[str] | None = None,
         name: str | None = None,
+        model: str | None = None,
         params: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Create a session through the machine's ``cm-proxy`` (leader only)."""
@@ -1189,15 +1190,20 @@ class HubClient:
         if name:
             validate_component(name, "name")
             payload["name"] = name
+        if model and model.strip():
+            payload["model"] = model.strip()
         return await asyncio.to_thread(self._post_json_sync, "/api/create", payload)
 
-    async def wake(self, address_or_id: str) -> dict[str, Any]:
+    async def wake(self, address_or_id: str, *, prompt: str | None = None) -> dict[str, Any]:
         """Wake an offline wakeable agent through its proxy (leader only)."""
 
         self._require_leader("wake an agent")
         agent_id = await self.resolve_agent_id(address_or_id)
+        body: dict[str, Any] = {}
+        if prompt and prompt.strip():
+            body["prompt"] = prompt.strip()
         return await asyncio.to_thread(
-            self._post_json_sync, f"/api/agents/{agent_id}/wake", {}
+            self._post_json_sync, f"/api/agents/{agent_id}/wake", body
         )
 
     def _post_json_sync(

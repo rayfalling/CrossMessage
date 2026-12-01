@@ -139,7 +139,7 @@ export interface HubClientLike {
   uploadFile(filePath: string): Promise<FileMeta>;
   downloadFile(fileId: string, outPath: string): Promise<DownloadResult>;
   create(input: CreateInput): Promise<CreateResult>;
-  wake(addressOrId: string): Promise<WakeResult>;
+  wake(addressOrId: string, prompt?: string): Promise<WakeResult>;
 }
 
 export class HubError extends Error {
@@ -761,15 +761,22 @@ export class HubClient implements HubClientLike {
       }
       payload.name = input.name;
     }
+    if (typeof input.model === "string" && input.model.trim().length > 0) {
+      payload.model = input.model.trim();
+    }
     return this.postJson<CreateResult>("/api/create", payload);
   }
 
-  async wake(addressOrId: string): Promise<WakeResult> {
+  async wake(addressOrId: string, prompt?: string): Promise<WakeResult> {
     this.requireLeader("wake an agent");
     const id = await this.resolveAgentId(addressOrId);
+    const body: Record<string, unknown> = {};
+    if (typeof prompt === "string" && prompt.trim().length > 0) {
+      body.prompt = prompt.trim();
+    }
     return this.postJson<WakeResult>(
       `/api/agents/${encodeURIComponent(id)}/wake`,
-      {},
+      body,
     );
   }
 

@@ -224,6 +224,7 @@ export interface CreateInput {
   prompt: string;
   rooms?: string[];
   name?: string;
+  model?: string;
   params?: Record<string, unknown>;
 }
 
@@ -285,9 +286,26 @@ export interface DshSessionHeader {
   [key: string]: unknown;
 }
 
-export interface DshSession {
-  header: DshSessionHeader;
+export interface DshSessionEvent {
+  seq?: number;
+  time?: number;
+  type: string;
+  data?: unknown;
   [key: string]: unknown;
+}
+
+export interface DshSession {
+  id?: string;
+  header: DshSessionHeader;
+  snapshotEvents?(offset?: number): Iterable<DshSessionEvent>;
+  [key: string]: unknown;
+}
+
+export interface DshAgentErrorContext {
+  agent?: DshAgent;
+  turn?: number;
+  step?: number;
+  error?: unknown;
 }
 
 export interface DshAgent {

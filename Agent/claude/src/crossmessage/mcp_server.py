@@ -678,8 +678,8 @@ async def cm_lookup(
         "Create a session on a machine through its cm-proxy (leader only). "
         "`machine` and `harness` select the target proxy; `cwd` is the new "
         "session's working directory; `prompt` is its first task; `rooms` is an "
-        "optional comma-separated room list. A member connection or a Task "
-        "subagent gets a not_leader error. " + SECURITY_NOTE
+        "optional comma-separated room list; `model` is an optional model name. "
+        "A member connection or a Task subagent gets a not_leader error. " + SECURITY_NOTE
     )
 )
 async def cm_create(
@@ -688,18 +688,22 @@ async def cm_create(
     cwd: str,
     prompt: str,
     rooms: str = "",
+    model: str = "",
 ) -> str:
     runtime = _get_runtime()
     try:
         client = _require_leader_client(runtime, "create a session")
         room_list = [room.strip() for room in rooms.split(",") if room.strip()]
-        result = await client.create(
-            machine=machine,
-            harness=harness,
-            cwd=cwd,
-            prompt=prompt,
-            rooms=room_list,
-        )
+        kwargs: dict[str, Any] = {
+            "machine": machine,
+            "harness": harness,
+            "cwd": cwd,
+            "prompt": prompt,
+            "rooms": room_list,
+        }
+        if model.strip():
+            kwargs["model"] = model.strip()
+        result = await client.create(**kwargs)
         return json.dumps(result, ensure_ascii=False, indent=2)
     except Exception as exc:  # noqa: BLE001
         return _tool_error(exc)
@@ -709,15 +713,19 @@ async def cm_create(
     description=(
         "Wake an offline, wakeable agent through its machine's cm-proxy (leader "
         "only). `address_or_id` accepts a full machine/harness/name address, a "
-        "short name, or id:<uuid>. A member connection or a Task subagent gets a "
-        "not_leader error. " + SECURITY_NOTE
+        "short name, or id:<uuid>. `prompt` is an optional wake instruction "
+        "(defaults to continuing pending work or waiting for user input). "
+        "A member connection or a Task subagent gets a not_leader error. " + SECURITY_NOTE
     )
 )
-async def cm_wake(address_or_id: str) -> str:
+async def cm_wake(address_or_id: str, prompt: str = "") -> str:
     runtime = _get_runtime()
     try:
         client = _require_leader_client(runtime, "wake an agent")
-        result = await client.wake(address_or_id)
+        if prompt.strip():
+            result = await client.wake(address_or_id, prompt=prompt.strip())
+        else:
+            result = await client.wake(address_or_id)
         return json.dumps(result, ensure_ascii=False, indent=2)
     except Exception as exc:  # noqa: BLE001
         return _tool_error(exc)

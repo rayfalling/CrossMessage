@@ -34,6 +34,43 @@ use crate::harness::{
 
 /// Shared daemon state. One instance lives for the whole process so launches
 /// and their resume metadata survive proxy-channel reconnects.
+/// Default prompt for `wake` when the Hub does not specify one.
+/// Keeps a woken agent from exiting immediately when previous tasks are done.
+pub const DEFAULT_WAKE_PROMPT: &str = "You have been woken up. Check your CrossMessage inbox (cm_inbox) and continue any unfinished tasks. If all previous tasks are complete and there are no pending messages, do not exit; report that you are ready and wait for user input or new instructions.";
+
+fn replace_legacy_continue_prompt(argv: &mut [String], wake_prompt: &str) {
+    let mut i = 0;
+    while i + 1 < argv.len() {
+        let flag = argv[i].as_str();
+        if (flag == "-p" || flag == "--prompt")
+            && (argv[i + 1].trim().eq_ignore_ascii_case("continue.")
+                || argv[i + 1].trim().eq_ignore_ascii_case("continue"))
+        {
+            argv[i + 1] = wake_prompt.to_string();
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+}
+
+fn validate_model(model: &str) -> Result<(), String> {
+    let trimmed = model.trim();
+    if trimmed.is_empty() || trimmed.len() > 128 {
+        return Err("model must be between 1 and 128 characters".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("model must not start with '-'".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || !matches!(c, 'A'..='Z' | 'a'..='z' | '0'..='9' | '.' | '_' | '-' | ':' | '/' | '[' | ']'))
+    {
+        return Err("model contains invalid characters".to_string());
+    }
+    Ok(())
+}
+
 pub struct Runtime {
     config: ProxySection,
     harnesses: HashMap<String, HarnessConfig>,
@@ -421,6 +458,28 @@ impl Runtime {
         let rooms = validate_rooms(&command.rooms)?;
 
         let mut params = command.params.clone();
+        // Optional `model` parameter: if the harness declared `params.model`
+        // (for `{model}` in argv), let `render_argv` substitute it; otherwise
+        // handle it directly (Claude `--model` + `ANTHROPIC_MODEL`, DSH `CM_MODEL`).
+        let implicit_model = if !harness.params.contains_key("model") {
+            match params.remove("model") {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let m = raw.trim().to_string();
+                    validate_model(&m)
+                        .map_err(|message| Reject::new("invalid_params", message))?;
+                    Some(m)
+                }
+                _ => None,
+            }
+        } else {
+            if let Some(raw) = params.get("model")
+                && !raw.trim().is_empty()
+            {
+                validate_model(raw)
+                    .map_err(|message| Reject::new("invalid_params", message))?;
+            }
+            None
+        };
         // `prompt` is a first-class create field; harnesses opt in by
         // declaring `params.prompt`, otherwise it is not part of argv.
         if !command.prompt.is_empty() && harness.params.contains_key("prompt") {
@@ -431,7 +490,7 @@ impl Runtime {
         let mut argv = render_argv(&harness.argv, &params, &harness.params, None, true)
             .map_err(|message| Reject::new("invalid_params", message))?;
 
-        let env = build_env(
+        let mut env = build_env(
             &self.config,
             &harness,
             &agent,
@@ -439,6 +498,18 @@ impl Runtime {
             &command.token,
             &command.session_secret,
         );
+        if let Some(model) = implicit_model {
+            match harness.config_mode {
+                ConfigMode::ClaudeMcpConfig => {
+                    argv.push("--model".to_string());
+                    argv.push(model.clone());
+                    set_env(&mut env, "ANTHROPIC_MODEL", &model);
+                }
+                ConfigMode::DshEnv => {
+                    set_env(&mut env, "CM_MODEL", &model);
+                }
+            }
+        }
         let mcp_config = self.write_config(&harness, &cwd, &command.launch_id, &env)?;
         if let Some(path) = &mcp_config {
             append_mcp_flags(&mut argv, path);
@@ -557,11 +628,17 @@ impl Runtime {
             None => (record.agent.clone(), record.rooms.clone()),
         };
 
+        let wake_prompt = if !command.prompt.trim().is_empty() {
+            command.prompt.trim().to_string()
+        } else {
+            DEFAULT_WAKE_PROMPT.to_string()
+        };
         let mut params = command.params.clone();
-        if !command.prompt.is_empty() && harness.params.contains_key("prompt") {
+        let resume_uses_prompt = harness.resume_argv.iter().any(|arg| arg.contains("{prompt}"));
+        if resume_uses_prompt && harness.params.contains_key("prompt") {
             params
                 .entry("prompt".to_string())
-                .or_insert_with(|| command.prompt.clone());
+                .or_insert_with(|| wake_prompt.clone());
         }
         let mut argv = render_argv(
             &harness.resume_argv,
@@ -571,6 +648,7 @@ impl Runtime {
             false,
         )
         .map_err(|message| Reject::new("invalid_params", message))?;
+        replace_legacy_continue_prompt(&mut argv, &wake_prompt);
 
         let mcp_config = self.write_config(&harness, &record.cwd, &command.launch_id, &env)?;
         if let Some(path) = &mcp_config {
@@ -1766,6 +1844,24 @@ mod tests {
         }
     }
 
+    fn wake_command(launch_id: &str, session: Option<&str>) -> ProxyCommand {
+        ProxyCommand {
+            request_id: "h-wake".to_string(),
+            command: CommandKind::Wake,
+            launch_id: launch_id.to_string(),
+            harness: "claude-code".to_string(),
+            cwd: None,
+            prompt: String::new(),
+            params: HashMap::new(),
+            rooms: Vec::new(),
+            token: "cm2_wake".to_string(),
+            session_secret: "secret".to_string(),
+            session: session.map(str::to_string),
+            agent: Some(agent()),
+            text: String::new(),
+        }
+    }
+
     #[test]
     fn create_validates_harness_and_required_fields_in_order() {
         let runtime = runtime(4, 4);
@@ -1871,5 +1967,86 @@ mod tests {
         let restored = table.launches.get("saved").expect("restored");
         assert_eq!(restored.state, LaunchState::Stopped);
         assert!(restored.stop.is_none());
+    }
+
+    #[test]
+    fn wake_populates_default_prompt_and_upgrades_legacy_continue() {
+        // Case 1: resume_argv uses {prompt} placeholder
+        let mut h1 = harness("claude-code", 2);
+        h1.params.get_mut("prompt").unwrap().max_len = Some(8192);
+        h1.resume_argv = vec![
+            "--resume".to_string(),
+            "{session}".to_string(),
+            "-p".to_string(),
+            "{prompt}".to_string(),
+        ];
+        let rt1 = Arc::new(Runtime::new(
+            proxy_section(),
+            HashMap::from([("claude-code".to_string(), h1)]),
+        ));
+        rt1.table().launches.insert("l1".to_string(), record("l1"));
+        let mut cmd = wake_command("l1", Some("sess-1"));
+        cmd.prompt.clear();
+        let plan1 = rt1.prepare_wake(&cmd).expect("wake with default prompt");
+        assert_eq!(plan1.argv[3], DEFAULT_WAKE_PROMPT);
+
+        // Explicit prompt overrides default
+        cmd.prompt = "Check PR #42".to_string();
+        let plan_custom = rt1.prepare_wake(&cmd).expect("wake with custom prompt");
+        assert_eq!(plan_custom.argv[3], "Check PR #42");
+
+        // Case 2: legacy config with hardcoded "-p", "Continue." is auto-upgraded
+        let mut h2 = harness("claude-code", 2);
+        h2.resume_argv = vec![
+            "--resume".to_string(),
+            "{session}".to_string(),
+            "-p".to_string(),
+            "Continue.".to_string(),
+        ];
+        let rt2 = Arc::new(Runtime::new(
+            proxy_section(),
+            HashMap::from([("claude-code".to_string(), h2)]),
+        ));
+        rt2.table().launches.insert("l2".to_string(), record("l2"));
+        let mut cmd2 = wake_command("l2", Some("sess-2"));
+        cmd2.prompt.clear();
+        let plan2 = rt2.prepare_wake(&cmd2).expect("legacy continue upgraded");
+        assert_eq!(plan2.argv[3], DEFAULT_WAKE_PROMPT);
+    }
+
+    #[test]
+    fn create_supports_model_param_for_claude_and_dsh() {
+        // Claude harness: appends --model and sets ANTHROPIC_MODEL
+        let mut hc = harness("claude-code", 2);
+        hc.config_mode = ConfigMode::ClaudeMcpConfig;
+        hc.mcp_command = Some("uv".to_string());
+        let rtc = Arc::new(Runtime::new(
+            proxy_section(),
+            HashMap::from([("claude-code".to_string(), hc)]),
+        ));
+        let mut cmd = create_command();
+        cmd.params
+            .insert("model".to_string(), "claude-opus-5-5-hc-yd[1m]".to_string());
+        let plan = rtc.prepare_create(&cmd).expect("claude create with model");
+        assert!(plan.argv.windows(2).any(|w| w == ["--model", "claude-opus-5-5-hc-yd[1m]"]));
+        assert_eq!(
+            env_value(&plan.env, "ANTHROPIC_MODEL"),
+            Some("claude-opus-5-5-hc-yd[1m]")
+        );
+
+        // DSH harness: sets CM_MODEL
+        let rtd = runtime(2, 2);
+        let mut cmd_d = create_command();
+        cmd_d
+            .params
+            .insert("model".to_string(), "deepseek-reasoner".to_string());
+        let plan_d = rtd.prepare_create(&cmd_d).expect("dsh create with model");
+        assert_eq!(env_value(&plan_d.env, "CM_MODEL"), Some("deepseek-reasoner"));
+
+        // Invalid model starting with '-' is rejected
+        let mut bad = create_command();
+        bad.params.insert("model".to_string(), "--evil".to_string());
+        let reject = rtd.prepare_create(&bad).err().expect("reject bad model");
+        assert_eq!(reject.code, "invalid_params");
     }
 }
