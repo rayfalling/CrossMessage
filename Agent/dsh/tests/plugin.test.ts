@@ -407,14 +407,16 @@ function stateFor(
 // Registration
 // ---------------------------------------------------------------------------
 
-test("apply registers the four DSH hooks and thirteen tools", () => {
+test("apply registers the DSH hooks and thirteen tools", () => {
   const { hooks, tools, getInjectedNames } = setup();
 
   assert.deepEqual([...hooks.keys()].sort(), [
     "agent/disposed",
+    "agent/error",
     "agent/pre-step",
     "agent/session-start",
     "agent/turn-stopping",
+    "session/event",
   ]);
   for (const [name, list] of hooks) {
     assert.equal(list.length, 1, `hook ${name} must be registered once`);

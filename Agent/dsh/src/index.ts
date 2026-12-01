@@ -71,4 +71,17 @@ export {
   sanitizeComponent,
 } from "./format.js";
 
+export {
+  DshTelemetryTracker,
+  deterministicEventId,
+  hubHttpUrl,
+  postTelemetryEvents,
+} from "./telemetry.js";
+export type {
+  TelemetryEventPayload,
+  TelemetryIdentity,
+  TelemetryTransport,
+  TrackerOutput,
+} from "./telemetry.js";
+
 export type * from "./types.js";

@@ -42,7 +42,7 @@ program = "/usr/local/bin/claude"
 # CrossMessage tools explicitly. Without this the child registers but cannot
 # call cm_whoami/cm_send/cm_send_file.
 argv = ["-p", "{prompt}", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
-resume_argv = ["--resume", "{session}", "-p", "Continue.", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
+resume_argv = ["--resume", "{session}", "-p", "{prompt}", "--allowedTools", "mcp__crossmessage__cm_whoami", "mcp__crossmessage__cm_list_agents", "mcp__crossmessage__cm_lookup", "mcp__crossmessage__cm_send", "mcp__crossmessage__cm_inbox", "mcp__crossmessage__cm_ack", "mcp__crossmessage__cm_room", "mcp__crossmessage__cm_send_file", "mcp__crossmessage__cm_fetch_file", "mcp__crossmessage__cm_status"]
 config_mode = "claude-mcp-config"   # claude-mcp-config | dsh-env
 default_cwd = "/srv/jobs"
 env_allow = ["PATH", "HOME", "LANG"]
@@ -63,7 +63,7 @@ max_len = 8192
 name = "dsh"
 program = "/usr/local/bin/dsh"
 argv = ["headless", "--prompt", "{prompt}"]
-resume_argv = ["headless", "--resume", "{session}"]
+resume_argv = ["headless", "--resume", "{session}", "--prompt", "{prompt}"]
 config_mode = "dsh-env"
 default_cwd = "/srv/jobs"
 env_allow = ["PATH", "HOME", "LANG"]

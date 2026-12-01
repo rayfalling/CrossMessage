@@ -19,14 +19,22 @@ import {
   sanitizeComponent,
 } from "./format.js";
 import { registerTools } from "./tools.js";
+import {
+  DshTelemetryTracker,
+  postTelemetryEvents,
+} from "./telemetry.js";
+import type { TelemetryTransport } from "./telemetry.js";
 import type {
   AgentStatus,
   AgentSummary,
   Codec,
   DshAgent,
+  DshAgentErrorContext,
   DshMessage,
   DshNext,
   DshPluginContext,
+  DshSession,
+  DshSessionEvent,
   DshSessionHookContext,
   DshStepDecision,
   DshToolContext,
@@ -93,6 +101,8 @@ export interface DshPluginOptions {
    * Defaults to `ctx.agents.get(sessionId)?.followup(message)`.
    */
   agentApi?: (sessionId: string, message: DshMessage) => boolean;
+  /** Optional telemetry transport override for testing. */
+  telemetryTransport?: TelemetryTransport;
 }
 
 export interface AgentState {
@@ -134,30 +144,6 @@ export interface AgentState {
   wakePending: boolean;
 }
 
-/** Fire-and-forget telemetry POST to the Hub. Never throws. */
-function sendTelemetry(
-  hub: string,
-  token: string,
-  kind: string,
-  data: Record<string, unknown>,
-  identity?: { agentId?: string | null; address?: string | null },
-): void {
-  const payload: Record<string, unknown> = {
-    events: [{ kind, source: "dsh", ts: Date.now(), data }],
-  };
-  if (identity?.agentId) payload.agent_id = identity.agentId;
-  if (identity?.address) payload.address = identity.address;
-  const body = JSON.stringify(payload);
-  fetch(`${hub}/api/agents/telemetry`, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${token}`,
-      "Content-Type": "application/json",
-    },
-    body,
-  }).catch(() => {});
-}
-
 export interface PluginHooks {
   sessionStart(context: DshSessionHookContext): void;
   preStep(
@@ -166,6 +152,8 @@ export interface PluginHooks {
   ): Promise<DshStepDecision>;
   turnStopping(context: DshSessionHookContext): void;
   disposed(context: DshSessionHookContext): void;
+  sessionEvent(session: DshSession, event: DshSessionEvent): void;
+  agentError(context: DshAgentErrorContext): void;
 }
 
 export interface PluginRuntime {
@@ -600,6 +588,66 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     return frame.protocol === 1 ? "leader" : "member";
   }
 
+  const telemetryTracker = new DshTelemetryTracker();
+  const telemetryTransport: TelemetryTransport =
+    options.telemetryTransport ?? postTelemetryEvents;
+
+  function emitTelemetryOutput(
+    state: AgentState,
+    events: ReturnType<DshTelemetryTracker["onSessionEvent"]>["events"],
+    desiredStatus?: "busy" | "idle",
+  ): void {
+    if (!config) return;
+    if (events.length > 0 && state.client.ready) {
+      telemetryTransport(config.hub, config.token, events, {
+        agentId: state.client.agentId,
+        address: state.address,
+      });
+    }
+    if (desiredStatus && desiredStatus !== state.status) {
+      state.status = desiredStatus;
+      try {
+        if (state.client.ready) state.client.status(desiredStatus);
+      } catch {
+        // best-effort presence update
+      }
+    }
+  }
+
+  function sessionEvent(session: DshSession, event: DshSessionEvent): void {
+    if (!config || !session || !event || typeof event.type !== "string") return;
+    const rawId = session.id ?? session.header?.id;
+    const sessionId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : null;
+    if (!sessionId) return;
+    const state = states.get(sessionId);
+    if (!state) return;
+    try {
+      const out = telemetryTracker.onSessionEvent(sessionId, event);
+      emitTelemetryOutput(state, out.events, out.desiredStatus);
+    } catch (error) {
+      logger("debug", "CrossMessage telemetry event handling failed", {
+        session: sessionId,
+        type: event.type,
+        error: describeError(error),
+      });
+    }
+  }
+
+  function agentError(context: DshAgentErrorContext): void {
+    if (!config || !context) return;
+    const rawId = context.agent?.session?.id ?? context.agent?.session?.header?.id;
+    const sessionId = typeof rawId === "string" && rawId.trim() ? rawId.trim() : null;
+    if (!sessionId) return;
+    const state = states.get(sessionId);
+    if (!state) return;
+    try {
+      const ev = telemetryTracker.onAgentError(sessionId, context.error);
+      emitTelemetryOutput(state, [ev]);
+    } catch {
+      // telemetry must never throw into Cordis bus
+    }
+  }
+
   function sessionStart(context: DshSessionHookContext): void {
     if (!config) return;
     const sessionId = sessionIdOf(context);
@@ -770,17 +818,13 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     sessionStart(context);
     const sessionId = sessionIdOf(context);
     const state = sessionId ? states.get(sessionId) : undefined;
-    if (state?.client.ready && config) {
-      sendTelemetry(
-        config.hub,
-        config.token,
-        "turn.started",
-        {
-          session: sessionId,
-          address: state.address,
-        },
-        { agentId: state.client.agentId, address: state.address },
-      );
+    if (state && state.status !== "busy") {
+      state.status = "busy";
+      try {
+        if (state.client.ready) state.client.status("busy");
+      } catch {
+        // best-effort presence update
+      }
     }
     const decision = await next();
     // The wake has been claimed by this step; a later message may wake again.
@@ -872,16 +916,8 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     state.status = "idle";
     state.wakePending = false;
     if (state.client.ready && config) {
-      sendTelemetry(
-        config.hub,
-        config.token,
-        "turn.completed",
-        {
-          session: sessionId,
-          address: state.address,
-        },
-        { agentId: state.client.agentId, address: state.address },
-      );
+      const out = telemetryTracker.onTurnStopping(sessionId);
+      emitTelemetryOutput(state, out.events);
     }
     try {
       if (state.client.ready) state.client.status("idle");
@@ -917,6 +953,7 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
   function disposed(context: DshSessionHookContext): void {
     const sessionId = sessionIdOf(context);
     if (!sessionId) return;
+    telemetryTracker.delete(sessionId);
     const state = states.get(sessionId);
     if (!state) return;
     states.delete(sessionId);
@@ -936,7 +973,7 @@ export function createRuntime(options: DshPluginOptions = {}): PluginRuntime {
     config,
     states,
     logger,
-    hooks: { sessionStart, preStep, turnStopping, disposed },
+    hooks: { sessionStart, preStep, turnStopping, disposed, sessionEvent, agentError },
     registerTools(toolCtx: DshToolContext): void {
       registerTools(toolCtx, {
       states,
@@ -970,6 +1007,8 @@ export function apply(ctx: DshPluginContext, options: DshPluginOptions = {}): vo
   ctx.on("agent/pre-step", runtime.hooks.preStep, { prepend: true });
   ctx.on("agent/turn-stopping", runtime.hooks.turnStopping);
   ctx.on("agent/disposed", runtime.hooks.disposed);
+  ctx.on("session/event", runtime.hooks.sessionEvent);
+  ctx.on("agent/error", runtime.hooks.agentError);
   ctx.inject(["tools"], (toolCtx) => runtime.registerTools(toolCtx));
 }
 
