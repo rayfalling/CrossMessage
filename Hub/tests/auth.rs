@@ -66,6 +66,9 @@ fn hello_v2(
         token: token.to_string(),
         credential: String::new(),
         requested_role,
+        replace_session: false,
+        previous_session: None,
+        previous_session_secret: None,
         codecs: vec!["json".to_string()],
         agent: agent(machine, harness, name, id, session),
     }))
@@ -80,6 +83,9 @@ async fn credential_mode_rejects_v1_clients() -> anyhow::Result<()> {
         token: hub.token.clone(),
         credential: String::new(),
         requested_role: None,
+        replace_session: false,
+        previous_session: None,
+        previous_session_secret: None,
         codecs: vec!["json".to_string()],
         agent: agent("m1", "cc", "legacy", None, None),
     }))?;
@@ -223,6 +229,9 @@ async fn headless_session_secret_binds_and_rejects_a_wrong_secret() -> anyhow::R
             token: raw.to_string(),
             credential: String::new(),
             requested_role: None,
+            replace_session: false,
+            previous_session: None,
+            previous_session_secret: None,
             codecs: vec!["json".to_string()],
             agent: AgentInfo {
                 machine: "m1".to_string(),
@@ -360,5 +369,158 @@ async fn a_claimed_id_must_match_the_bound_address() -> anyhow::Result<()> {
         other => panic!("expected address_in_use, got {other:?}"),
     }
     let _ = client.id;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replace_session_registers_fresh_agent_inheriting_name() -> anyhow::Result<()> {
+    let hub = TestHub::start().await;
+    let (old_client, _) = connect_v2_session(
+        &hub,
+        &hub.token,
+        "m1",
+        "cc",
+        "MessiahMain",
+        None,
+        Some("sess-old"),
+        None,
+        None,
+        &["json"],
+    )
+    .await?;
+    let old_id = old_client.id;
+    drop(old_client);
+
+    let (new_client, welcome) = common::connect_hello(
+        hub.addr,
+        Hello {
+            protocol: PROTOCOL_VERSION_V2,
+            token: hub.token.clone(),
+            credential: String::new(),
+            requested_role: None,
+            replace_session: true,
+            previous_session: Some("sess-old".to_string()),
+            previous_session_secret: None,
+            codecs: vec!["json".to_string()],
+            agent: agent("m1", "cc", "MessiahMain", None, Some("sess-new")),
+        },
+    )
+    .await?;
+    let new_id = match welcome {
+        ServerFrame::Welcome { agent_id, .. } => agent_id,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    assert_ne!(new_id, old_id);
+    assert_eq!(new_client.id, new_id);
+
+    // Snapshot shows both old (offline) and new (online) inheriting the same name.
+    let http = reqwest::Client::new();
+    let snap: serde_json::Value = http
+        .get(format!("http://{}/api/ui/snapshot", hub.addr))
+        .bearer_auth(&hub.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let agents = snap["agents"].as_array().expect("agents array");
+    let old_entry = agents
+        .iter()
+        .find(|a| a["id"].as_str() == Some(&old_id.to_string()))
+        .expect("old offline agent present");
+    let new_entry = agents
+        .iter()
+        .find(|a| a["id"].as_str() == Some(&new_id.to_string()))
+        .expect("new online agent present");
+    assert_eq!(old_entry["online"].as_bool(), Some(false));
+    assert_eq!(new_entry["online"].as_bool(), Some(true));
+    assert_eq!(new_entry["name"].as_str(), Some("MessiahMain"));
+
+    // Deleting the old offline agent must not erase the new online agent's address binding.
+    let del_resp = http
+        .delete(format!("http://{}/api/agents/{}", hub.addr, old_id))
+        .bearer_auth(&hub.token)
+        .send()
+        .await?;
+    assert!(del_resp.status().is_success());
+
+    let lookup: serde_json::Value = http
+        .get(format!("http://{}/api/lookup?name=MessiahMain", hub.addr))
+        .bearer_auth(&hub.token)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let matches = lookup["matches"].as_array().expect("matches array");
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0]["id"].as_str(), Some(new_id.to_string().as_str()));
+    assert_eq!(matches[0]["online"].as_bool(), Some(true));
+
+    let _ = new_client;
+    Ok(())
+}
+
+#[tokio::test]
+async fn credential_mode_replace_session_requires_previous_session_proof() -> anyhow::Result<()> {
+    let raw = "leader-token-0123456789";
+    let hub = start_credential(vec![token(Role::Leader, raw)]).await;
+    let (old_client, _) = connect_v2_session(
+        &hub,
+        raw,
+        "m1",
+        "cc",
+        "MessiahMain",
+        None,
+        Some("sess-old"),
+        None,
+        None,
+        &["json"],
+    )
+    .await?;
+    let old_id = old_client.id;
+    drop(old_client);
+
+    // Wrong proof is rejected.
+    let rejected = raw_hello_exchange(
+        &hub,
+        serde_json::to_value(ClientFrame::Hello(Hello {
+            protocol: PROTOCOL_VERSION_V2,
+            token: raw.to_string(),
+            credential: String::new(),
+            requested_role: None,
+            replace_session: true,
+            previous_session: Some("wrong-sess".to_string()),
+            previous_session_secret: None,
+            codecs: vec!["json".to_string()],
+            agent: agent("m1", "cc", "MessiahMain", None, Some("sess-new")),
+        }))?,
+    )
+    .await?;
+    match rejected {
+        ServerFrame::Error { code, .. } => assert_eq!(code, ErrorCode::AddressInUse),
+        other => panic!("expected address_in_use, got {other:?}"),
+    }
+
+    // Correct previous_session proof registers a new agent id.
+    let (new_client, welcome) = common::connect_hello(
+        hub.addr,
+        Hello {
+            protocol: PROTOCOL_VERSION_V2,
+            token: raw.to_string(),
+            credential: String::new(),
+            requested_role: None,
+            replace_session: true,
+            previous_session: Some("sess-old".to_string()),
+            previous_session_secret: None,
+            codecs: vec!["json".to_string()],
+            agent: agent("m1", "cc", "MessiahMain", None, Some("sess-new")),
+        },
+    )
+    .await?;
+    let new_id = match welcome {
+        ServerFrame::Welcome { agent_id, .. } => agent_id,
+        other => panic!("expected welcome, got {other:?}"),
+    };
+    assert_ne!(new_id, old_id);
+    let _ = new_client;
     Ok(())
 }

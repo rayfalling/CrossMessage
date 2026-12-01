@@ -495,6 +495,9 @@ async fn bad_token_is_rejected() -> anyhow::Result<()> {
         token: "definitely-not-the-token".to_string(),
         credential: String::new(),
         requested_role: None,
+        replace_session: false,
+        previous_session: None,
+        previous_session_secret: None,
         codecs: vec!["json".to_string()],
         agent: AgentInfo {
             machine: "m1".to_string(),

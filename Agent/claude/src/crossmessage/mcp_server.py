@@ -45,7 +45,7 @@ from .protocol import (
     validate_status,
 )
 from .spool import Spool, default_spool_dir
-from .telemetry import telemetry_poller
+from .telemetry import read_live_claude_session, telemetry_poller
 
 logger = logging.getLogger("crossmessage.mcp")
 
@@ -324,6 +324,10 @@ def _build_runtime() -> Runtime:
         runtime.config_error = "CM_TOKEN is not set"
     else:
         try:
+            live_session = read_live_claude_session(env)
+            initial_session = session_id_from_env(env) or (
+                str(live_session.get("sessionId") or "").strip() if live_session else ""
+            ) or None
             runtime.client = HubClient(
                 runtime.hub,
                 token,
@@ -331,7 +335,7 @@ def _build_runtime() -> Runtime:
                 on_message=runtime.record_message,
                 protocol=protocol,
                 requested_role=requested_role,
-                session=session_id_from_env(env),
+                session=initial_session,
                 session_secret=env.get("CM_SESSION_SECRET") or None,
                 codecs=codecs_from_env(env, protocol=protocol),
                 rooms=rooms_from_env(env),

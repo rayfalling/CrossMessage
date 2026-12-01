@@ -8,10 +8,13 @@ prompts, token usage, and accurate busy/idle presence to the Hub.
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import json
 import logging
 import os
 import re
+import subprocess
+import sys
 import time
 import urllib.request
 import uuid as uuid_mod
@@ -40,6 +43,26 @@ _TASK_ID_FROM_RESULT_RE = re.compile(
     r"(?:\btask\s+|ID:\s*|task_id['\"]?\s*[:=]\s*['\"]?)([A-Za-z0-9_-]{4,64})",
     re.IGNORECASE,
 )
+_AGENT_ID_FROM_RESULT_RE = re.compile(
+    r"\bagent_?id\s*[:=]\s*([A-Za-z0-9_.:-]{3,128})",
+    re.IGNORECASE,
+)
+_AGENT_NAME_FROM_RESULT_RE = re.compile(
+    r"^name\s*:\s*([A-Za-z0-9_.:-]{1,128})\s*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TEAMMATE_MSG_RE = re.compile(
+    r'<teammate-message\b[^>]*teammate_id=["\']([^"\']+)["\'][^>]*>(.*?)</teammate-message>',
+    re.DOTALL | re.IGNORECASE,
+)
+_ASYNC_LAUNCH_STATUSES = frozenset({"async_launched", "teammate_spawned"})
+_ASYNC_LAUNCH_PHRASES = (
+    "async",
+    "background",
+    "spawned successfully",
+    "is now running",
+)
+_CACHED_CLAUDE_PID: int | None = None
 _FAST_TASK_KEYWORDS = (
     "Monitor",
     "run_in_background",
@@ -130,6 +153,148 @@ def _encode_claude_project_dir(cwd: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "-", normalized)
 
 
+def _parent_pid_map_windows() -> dict[int, int]:
+    """Snapshot PID -> parent PID on Windows via kernel32 without spawning subprocesses."""
+    if os.name != "nt":
+        return {}
+    TH32CS_SNAPPROCESS = 0x00000002
+    INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", ctypes.c_uint32),
+            ("cntUsage", ctypes.c_uint32),
+            ("th32ProcessID", ctypes.c_uint32),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", ctypes.c_uint32),
+            ("cntThreads", ctypes.c_uint32),
+            ("th32ParentProcessID", ctypes.c_uint32),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", ctypes.c_uint32),
+            ("szExeFile", ctypes.c_wchar * 260),
+        ]
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == INVALID_HANDLE_VALUE:
+        return {}
+    parents: dict[int, int] = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+        if kernel32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(entry)):
+            while True:
+                parents[int(entry.th32ProcessID)] = int(entry.th32ParentProcessID)
+                if not kernel32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(entry)):
+                    break
+    finally:
+        kernel32.CloseHandle(ctypes.c_void_p(snap))
+    return parents
+
+
+def _ancestor_pids(max_depth: int = 12) -> list[int]:
+    """Return ancestor PIDs starting from the parent of the current process."""
+    cur = os.getpid()
+    out: list[int] = []
+    seen = {cur}
+    if os.name == "nt":
+        parents = _parent_pid_map_windows()
+        for _ in range(max_depth):
+            ppid = parents.get(cur)
+            if not ppid or ppid in seen:
+                break
+            out.append(ppid)
+            seen.add(ppid)
+            cur = ppid
+        return out
+
+    # POSIX: walk /proc/<pid>/stat on Linux, fall back to `ps` on macOS/BSD.
+    for _ in range(max_depth):
+        ppid: int | None = None
+        if cur == os.getpid():
+            ppid = os.getppid()
+        else:
+            stat_path = Path(f"/proc/{cur}/stat")
+            if stat_path.is_file():
+                try:
+                    raw = stat_path.read_text(encoding="utf-8", errors="ignore")
+                    rparen = raw.rfind(")")
+                    if rparen >= 0:
+                        fields = raw[rparen + 2 :].split()
+                        if len(fields) >= 2:
+                            ppid = int(fields[1])
+                except (OSError, ValueError):
+                    ppid = None
+            elif sys.platform == "darwin":
+                try:
+                    res = subprocess.run(
+                        ["ps", "-o", "ppid=", "-p", str(cur)],
+                        capture_output=True,
+                        text=True,
+                        timeout=1.0,
+                        check=False,
+                    )
+                    if res.returncode == 0 and res.stdout.strip().isdigit():
+                        ppid = int(res.stdout.strip())
+                except (OSError, subprocess.SubprocessError):
+                    ppid = None
+        if not ppid or ppid <= 1 or ppid in seen:
+            break
+        out.append(ppid)
+        seen.add(ppid)
+        cur = ppid
+    return out
+
+
+def discover_claude_session_file(
+    env: Mapping[str, str] | None = None,
+    *,
+    sessions_root: Path | None = None,
+) -> Path | None:
+    """Locate the owning Claude Code process's live ``~/.claude/sessions/<pid>.json``."""
+    global _CACHED_CLAUDE_PID
+    env_map = os.environ if env is None else env
+    root = sessions_root or (Path.home() / ".claude" / "sessions")
+    if not root.is_dir():
+        return None
+
+    env_pid = (env_map.get("CLAUDE_PID") or "").strip()
+    if env_pid.isdigit():
+        cand = root / f"{env_pid}.json"
+        if cand.is_file():
+            return cand
+
+    if sessions_root is None and _CACHED_CLAUDE_PID is not None:
+        cand = root / f"{_CACHED_CLAUDE_PID}.json"
+        if cand.is_file():
+            return cand
+
+    for pid in _ancestor_pids():
+        cand = root / f"{pid}.json"
+        if cand.is_file():
+            if sessions_root is None:
+                _CACHED_CLAUDE_PID = pid
+            return cand
+    return None
+
+
+def read_live_claude_session(
+    env: Mapping[str, str] | None = None,
+    *,
+    sessions_root: Path | None = None,
+) -> dict[str, Any] | None:
+    """Read the owning Claude Code session metadata JSON (updated live on ``/clear``)."""
+    path = discover_claude_session_file(env, sessions_root=sessions_root)
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def find_transcript_path(
     session_id: str | None = None,
     cwd: str | None = None,
@@ -205,6 +370,7 @@ class TranscriptTailer:
         self._tool_use_to_task: dict[str, str] = {}  # tool_use_id -> task_id
         self._seen_task_notifs: set[str] = set()
         self._agent_calls: dict[str, tuple[str, int]] = {}  # call_id -> (agent_type, ts_ms)
+        self._agent_id_to_call: dict[str, str] = {}  # agent_id / teammate name -> call_id
         self._question_call_ids: set[str] = set()
         self._pending_question_id: str | None = None
         self._turn_count = 0
@@ -372,7 +538,7 @@ class TranscriptTailer:
         events: list[dict[str, Any]] = []
         if not self._initialized:
             self._initialized = True
-            if size > self._initial_tail_bytes:
+            if self._initial_tail_bytes > 0 and size > self._initial_tail_bytes:
                 self._offset = size - self._initial_tail_bytes
                 events.extend(self._prescan_active_tasks(self._offset))
         elif size < self._offset:
@@ -423,6 +589,82 @@ class TranscriptTailer:
                     self._last_activity_ts_ms = ts_val
         return events
 
+    def _complete_subagent(
+        self,
+        call_id: str,
+        *,
+        ts: int,
+        status: str,
+        rec_uuid: str,
+        detail: str = "",
+        agent_id: str = "",
+        fallback_dur: int | None = None,
+        subkey: str = "",
+    ) -> dict[str, Any] | None:
+        if not call_id or call_id not in self._agent_calls:
+            return None
+        agent_type, a_start = self._agent_calls.pop(call_id)
+        for k in [key for key, cid in self._agent_id_to_call.items() if cid == call_id]:
+            self._agent_id_to_call.pop(k, None)
+        a_dur = max(0, ts - a_start) if a_start else fallback_dur
+        s_data: dict[str, Any] = {
+            "child_session": call_id,
+            "agent_type": agent_type,
+            "status": status,
+        }
+        if agent_id:
+            s_data["agent_id"] = agent_id
+        if detail:
+            s_data["detail"] = _clip(detail, 2000)
+        if a_dur is not None:
+            s_data["duration_ms"] = a_dur
+        return {
+            "event_id": _deterministic_event_id(
+                rec_uuid or call_id, "subagent.completed", subkey or call_id
+            ),
+            "kind": "subagent.completed",
+            "source": "claude",
+            "ts": ts,
+            "data": s_data,
+        }
+
+    def _emit_teammate_shutdowns(self, text: str, ts: int, rec_uuid: str) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx, m in enumerate(_TEAMMATE_MSG_RE.finditer(text)):
+            tm_id = m.group(1).strip()
+            body = m.group(2).strip()
+            if not tm_id or not body:
+                continue
+            is_shutdown = False
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    ptype = str(parsed.get("type") or "").lower()
+                    if ptype == "shutdown_approved" or (
+                        ptype == "shutdown_response" and parsed.get("approve") is True
+                    ):
+                        is_shutdown = True
+            except (json.JSONDecodeError, TypeError):
+                pass
+            if not is_shutdown:
+                continue
+            call_id = self._agent_id_to_call.get(tm_id) or (
+                tm_id if tm_id in self._agent_calls else ""
+            )
+            if call_id:
+                s_ev = self._complete_subagent(
+                    call_id,
+                    ts=ts,
+                    status="completed",
+                    rec_uuid=rec_uuid or tm_id,
+                    detail="teammate shutdown approved",
+                    agent_id=tm_id,
+                    subkey=f"{call_id}:shutdown:{idx}",
+                )
+                if s_ev is not None:
+                    out.append(s_ev)
+        return out
+
     def _emit_task_notifications(self, text: str, ts: int, rec_uuid: str) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for idx, notif in enumerate(_parse_task_notifications(text)):
@@ -465,24 +707,24 @@ class TranscriptTailer:
             started_ts = info["started_ts"] if info else 0
             dur = max(0, ts - started_ts) if started_ts else None
             tuid = notif["tool_use_id"]
-            if tuid and tuid in self._agent_calls:
-                agent_type, a_start = self._agent_calls.pop(tuid)
-                a_dur = max(0, ts - a_start) if a_start else dur
-                s_ev: dict[str, Any] = {
-                    "kind": "subagent.completed",
-                    "source": "claude",
-                    "ts": ts,
-                    "data": {
-                        "child_session": tid,
-                        "agent_type": agent_type,
-                        "status": status,
-                        "detail": _clip(summary, 2000),
-                    },
-                }
-                if a_dur is not None:
-                    s_ev["data"]["duration_ms"] = a_dur
-                s_ev["event_id"] = _deterministic_event_id(rec_uuid or tid, "subagent.completed", f"{tid}:{idx}")
-                out.append(s_ev)
+            sub_call_id = (
+                tuid
+                if (tuid and tuid in self._agent_calls)
+                else self._agent_id_to_call.get(tid, "")
+            )
+            if sub_call_id:
+                s_ev = self._complete_subagent(
+                    sub_call_id,
+                    ts=ts,
+                    status=status,
+                    rec_uuid=rec_uuid or tid,
+                    detail=summary,
+                    agent_id=tid,
+                    fallback_dur=dur,
+                    subkey=f"{sub_call_id}:{idx}",
+                )
+                if s_ev is not None:
+                    out.append(s_ev)
             ev: dict[str, Any] = {
                 "kind": "task.completed",
                 "source": "claude",
@@ -546,9 +788,14 @@ class TranscriptTailer:
         # Monitor events and background task completions are queued as queue-operation/enqueue.
         if rec_type == "queue-operation" and obj.get("operation") == "enqueue":
             c = obj.get("content")
-            if isinstance(c, str) and "<task-notification>" in c:
+            if isinstance(c, str):
                 ts = _parse_ts_ms(obj.get("timestamp"))
-                return self._emit_task_notifications(c, ts, f"qop-{ts}")
+                q_out: list[dict[str, Any]] = []
+                if "<task-notification>" in c:
+                    q_out.extend(self._emit_task_notifications(c, ts, f"qop-{ts}"))
+                if "<teammate-message" in c:
+                    q_out.extend(self._emit_teammate_shutdowns(c, ts, f"qop-{ts}"))
+                return q_out
             return []
 
         if rec_type not in ("user", "assistant"):
@@ -575,10 +822,13 @@ class TranscriptTailer:
 
         if rec_type == "user":
             content = msg.get("content")
+            tool_use_result = obj.get("toolUseResult")
             if isinstance(content, str):
                 text = content.strip()
                 if "<task-notification>" in text:
                     out.extend(self._emit_task_notifications(text, ts, rec_uuid))
+                elif "<teammate-message" in text:
+                    out.extend(self._emit_teammate_shutdowns(text, ts, rec_uuid))
                 elif text and not _is_internal_user_text(text):
                     out.append(self._start_new_turn(ts, text, rec_uuid))
             elif isinstance(content, list):
@@ -688,24 +938,47 @@ class TranscriptTailer:
                                     "data": ts_data,
                                 })
 
-                        # Synchronous Agent tool_result completes subagent (async ones finish via task-notification).
-                        if call_id and call_id in self._agent_calls and "async" not in res_text.lower() and "background" not in res_text.lower():
-                            agent_type, a_start = self._agent_calls.pop(call_id)
-                            a_dur = max(0, ts - a_start) if a_start else dur
-                            s_ev = {
-                                "kind": "subagent.completed",
-                                "source": "claude",
-                                "ts": ts,
-                                "data": {
-                                    "child_session": call_id,
-                                    "agent_type": agent_type,
-                                    "status": "failed" if is_err else "completed",
-                                },
-                            }
-                            if a_dur is not None:
-                                s_ev["data"]["duration_ms"] = a_dur
-                            s_ev["event_id"] = _deterministic_event_id(rec_uuid or call_id, "subagent.completed", call_id)
-                            out.append(s_ev)
+                        # Synchronous Agent tool_result completes subagent; async/teammate launches finish via
+                        # task-notification, TaskStop, or teammate shutdown_approved.
+                        if call_id and call_id in self._agent_calls:
+                            lowered = res_text.lower()
+                            tur = tool_use_result if isinstance(tool_use_result, Mapping) else None
+                            is_async_launch = (not is_err) and (
+                                (
+                                    tur is not None
+                                    and (
+                                        tur.get("isAsync") is True
+                                        or str(tur.get("status") or "").lower() in _ASYNC_LAUNCH_STATUSES
+                                    )
+                                )
+                                or any(phrase in lowered for phrase in _ASYNC_LAUNCH_PHRASES)
+                            )
+                            if is_async_launch:
+                                aliases: list[str] = []
+                                if tur is not None:
+                                    for key in ("agentId", "agent_id", "teammate_id", "name"):
+                                        val = tur.get(key)
+                                        if isinstance(val, str) and val.strip():
+                                            aliases.append(val.strip())
+                                m_aid = _AGENT_ID_FROM_RESULT_RE.search(res_text)
+                                if m_aid:
+                                    aliases.append(m_aid.group(1).strip())
+                                m_aname = _AGENT_NAME_FROM_RESULT_RE.search(res_text)
+                                if m_aname:
+                                    aliases.append(m_aname.group(1).strip())
+                                for alias in aliases:
+                                    self._agent_id_to_call[alias] = call_id
+                            else:
+                                s_ev = self._complete_subagent(
+                                    call_id,
+                                    ts=ts,
+                                    status="failed" if is_err else "completed",
+                                    rec_uuid=rec_uuid or call_id,
+                                    fallback_dur=dur,
+                                    subkey=call_id,
+                                )
+                                if s_ev is not None:
+                                    out.append(s_ev)
 
                         if call_id and call_id in self._question_call_ids:
                             self._question_call_ids.discard(call_id)
@@ -726,6 +999,8 @@ class TranscriptTailer:
                         t = blk["text"].strip()
                         if "<task-notification>" in t:
                             out.extend(self._emit_task_notifications(t, ts, rec_uuid))
+                        elif "<teammate-message" in t:
+                            out.extend(self._emit_teammate_shutdowns(t, ts, rec_uuid))
                         elif t and not _is_internal_user_text(t):
                             text_parts.append(t)
                 if text_parts:
@@ -818,6 +1093,21 @@ class TranscriptTailer:
                         elif tool_name == "TaskStop" and isinstance(raw_input, Mapping):
                             stop_tid = str(raw_input.get("task_id") or raw_input.get("shell_id") or "")
                             if stop_tid:
+                                sub_call_id = self._agent_id_to_call.get(stop_tid) or (
+                                    stop_tid if stop_tid in self._agent_calls else ""
+                                )
+                                if sub_call_id:
+                                    s_ev = self._complete_subagent(
+                                        sub_call_id,
+                                        ts=ts,
+                                        status="stopped",
+                                        rec_uuid=rec_uuid or call_id or stop_tid,
+                                        detail="stopped by TaskStop",
+                                        agent_id=stop_tid,
+                                        subkey=f"{sub_call_id}:stop",
+                                    )
+                                    if s_ev is not None:
+                                        out.append(s_ev)
                                 info_t = self._active_tasks.pop(stop_tid, None)
                                 kind_t = info_t["kind"] if info_t else "background"
                                 t_start = info_t["started_ts"] if info_t else 0
@@ -839,8 +1129,11 @@ class TranscriptTailer:
                                 out.append(st_ev)
                         elif tool_name == "Agent" and isinstance(raw_input, Mapping) and call_id:
                             sub_type = str(raw_input.get("subagent_type") or raw_input.get("name") or "Agent")
+                            sub_name = str(raw_input.get("name") or "").strip()
                             sub_desc = str(raw_input.get("description") or "")[:200]
                             self._agent_calls[call_id] = (sub_type, ts)
+                            if sub_name:
+                                self._agent_id_to_call[sub_name] = call_id
                             sa_ev: dict[str, Any] = {
                                 "kind": "subagent.started",
                                 "source": "claude",
@@ -969,36 +1262,91 @@ async def telemetry_poller(runtime: Any, interval: float = 1.5) -> None:
     last_path: Path | None = None
     last_sent_status: str | None = None
     last_gen = -1
+    tracked_session_id: str | None = (
+        (os.environ.get("CM_SESSION_ID") or os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+        or None
+    )
+    fresh_session = False
 
     while True:
         try:
             client = runtime.client
             if client is None:
                 return
+
+            live_meta = await asyncio.to_thread(read_live_claude_session)
+            live_sid = (
+                str(live_meta.get("sessionId") or "").strip()
+                if isinstance(live_meta, Mapping)
+                else ""
+            ) or None
+            if live_sid:
+                if tracked_session_id is None:
+                    tracked_session_id = live_sid
+                elif live_sid != tracked_session_id:
+                    logger.info(
+                        "detected Claude Code session rotation (%s -> %s); registering new agent",
+                        tracked_session_id,
+                        live_sid,
+                    )
+                    tracked_session_id = live_sid
+                    tailer = None
+                    last_path = None
+                    last_sent_status = None
+                    last_gen = -1
+                    fresh_session = True
+                    rotate = getattr(client, "rotate_session", None)
+                    if callable(rotate):
+                        await rotate(live_sid)
+                    await asyncio.sleep(0.2)
+                    continue
+
             if client.connected:
+                # Wait until the rotation reconnect has been welcomed (the
+                # client clears agent_id on rotate) so new transcript events
+                # are never posted to the retired agent.
+                cur_client_sid = getattr(client, "session_id", None) or getattr(client, "_session_id", None)
+                if fresh_session and not getattr(client, "agent_id", None):
+                    await asyncio.sleep(0.2)
+                    continue
+
                 gen = getattr(client, "connection_generation", 0)
                 if gen != last_gen:
                     last_gen = gen
                     last_sent_status = None
 
                 agent_id = getattr(client, "agent_id", None)
-                address = runtime.identity.address if runtime.identity else None
+                client_ident = getattr(client, "identity", None)
+                ident = client_ident or runtime.identity
+                address = ident.address if ident else None
                 token = (
                     getattr(client, "_token", None)
                     or getattr(client, "token", None)
                     or os.environ.get("CM_TOKEN", "")
                 )
                 session_id = (
-                    getattr(client, "_session_id", None)
+                    live_sid
+                    or cur_client_sid
                     or getattr(client, "session", None)
                     or os.environ.get("CLAUDE_CODE_SESSION_ID")
                 )
-                cwd = runtime.identity.cwd if runtime.identity else os.getcwd()
+                cwd = (ident.cwd if ident and ident.cwd else None) or os.getcwd()
 
-                path = find_transcript_path(session_id, cwd, started_at=started_at)
+                path = find_transcript_path(
+                    session_id,
+                    # After a /clear rotation the new transcript may not exist
+                    # yet; the cwd "newest file" fallback would pick the retired
+                    # session's transcript and replay it under the new agent.
+                    None if fresh_session else cwd,
+                    started_at=started_at,
+                )
                 if path is not None and path != last_path:
                     last_path = path
-                    tailer = TranscriptTailer(path)
+                    tailer = TranscriptTailer(
+                        path,
+                        initial_tail_bytes=0 if fresh_session else INITIAL_TAIL_BYTES,
+                    )
+                    fresh_session = False
                     logger.info("telemetry watching transcript: %s", path)
 
                 if tailer is not None and token and (agent_id or address):

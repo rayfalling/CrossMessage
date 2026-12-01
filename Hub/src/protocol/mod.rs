@@ -56,9 +56,23 @@ pub struct Hello {
     /// v2 revision: optional requested role. The Hub never upgrades.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requested_role: Option<Role>,
+    /// Explicitly retire an existing session bound to the same address and
+    /// register a fresh agent id inheriting the address (e.g. after `/clear`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace_session: bool,
+    /// Previous session id proving ownership of the superseded address binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_session: Option<String>,
+    /// Previous Hub-issued session secret proving ownership in credential mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_session_secret: Option<String>,
     #[serde(default)]
     pub codecs: Vec<String>,
     pub agent: AgentInfo,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn deserialize_token<'de, D>(deserializer: D) -> Result<String, D::Error>

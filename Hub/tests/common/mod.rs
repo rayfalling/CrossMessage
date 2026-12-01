@@ -248,6 +248,9 @@ pub async fn connect_to(
             token: token.to_string(),
             credential: String::new(),
             requested_role: None,
+            replace_session: false,
+            previous_session: None,
+            previous_session_secret: None,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
                 machine: machine.to_string(),
@@ -304,6 +307,9 @@ pub async fn connect_v2_session(
             token: token.to_string(),
             credential: String::new(),
             requested_role,
+            replace_session: false,
+            previous_session: None,
+            previous_session_secret: None,
             codecs: codecs.iter().map(|codec| codec.to_string()).collect(),
             agent: AgentInfo {
                 machine: machine.to_string(),
@@ -323,7 +329,7 @@ pub async fn connect_v2_session(
     .await
 }
 
-async fn connect_hello(addr: SocketAddr, hello: Hello) -> anyhow::Result<(Client, ServerFrame)> {
+pub async fn connect_hello(addr: SocketAddr, hello: Hello) -> anyhow::Result<(Client, ServerFrame)> {
     let url = format!("ws://{addr}/ws");
     let (mut ws, _) = connect_async(&url)
         .await

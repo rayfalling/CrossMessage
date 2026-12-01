@@ -445,6 +445,32 @@ impl ProxyRegistry {
         claimed
     }
 
+    /// Rebind an existing launch record from a superseded agent id to a newly
+    /// registered agent id (e.g. after `/clear` session rotation).
+    pub fn relink_token(
+        &self,
+        token_hash: &str,
+        old_agent_id: Uuid,
+        new_agent_id: Uuid,
+        session: Option<&str>,
+    ) -> bool {
+        let mut updated = false;
+        for mut launch in self.launches.iter_mut() {
+            if launch.token_hash == token_hash && launch.agent_id == Some(old_agent_id) {
+                launch.agent_id = Some(new_agent_id);
+                if let Some(sess) = session {
+                    launch.session = Some(sess.to_string());
+                }
+                updated = true;
+                break;
+            }
+        }
+        if updated {
+            self.persist();
+        }
+        updated
+    }
+
     pub fn launch_for_token_hash(&self, token_hash: &str) -> Option<LaunchRecord> {
         self.launches
             .iter()

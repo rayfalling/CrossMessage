@@ -54,6 +54,9 @@ pub async fn run(
         protocol,
         auth,
         requested_role,
+        replace_session,
+        previous_session,
+        previous_session_secret,
     } = accepted;
 
     let (tx, rx) = mpsc::channel(state.cfg.outbound_queue);
@@ -64,6 +67,9 @@ pub async fn run(
         &agent_info,
         &auth,
         requested_role,
+        replace_session,
+        previous_session.as_deref(),
+        previous_session_secret.as_deref(),
         protocol,
         codec,
         conn_id,
@@ -287,6 +293,9 @@ async fn resolve_and_register(
     info: &AgentInfo,
     auth: &AuthKind,
     requested_role: Option<Role>,
+    replace_session: bool,
+    previous_session: Option<&str>,
+    previous_session_secret: Option<&str>,
     protocol: u8,
     codec: Codec,
     conn_id: Uuid,
@@ -296,7 +305,7 @@ async fn resolve_and_register(
     let address = info.address();
     let _gate = state.identity_gate.lock().await;
 
-    let existing_id = state.identities.get(&address).map(|entry| *entry);
+    let mut existing_id = state.identities.get(&address).map(|entry| *entry);
     if let (Some(claimed), Some(current)) = (info.id, existing_id)
         && claimed != current
     {
@@ -306,6 +315,91 @@ async fn resolve_and_register(
         ));
     }
 
+    let (trust, pepper) = {
+        let auth_guard = state
+            .auth
+            .read()
+            .map_err(|_| HelloFailure::new(ErrorCode::Internal, "auth state poisoned"))?;
+        (auth_guard.trust, auth_guard.pepper.clone())
+    };
+
+    let mut replaced_old_id: Option<Uuid> = None;
+    if replace_session
+        && info.id.is_none()
+        && let Some(old_id) = existing_id
+    {
+        let old_record = match state.store.get_agent(old_id).await {
+            Ok(record) => record,
+            Err(err) => {
+                tracing::error!(%err, "failed to load previous agent record for session replacement");
+                return Err(HelloFailure::new(
+                    ErrorCode::Internal,
+                    "failed to load session binding",
+                ));
+            }
+        };
+        let same_session = match (trust, old_record.as_ref()) {
+            (Trust::Credential, Some(rec)) => {
+                let new_hash = info.session.as_deref().map(|s| session_hash(&pepper, s));
+                rec.session_hash
+                    .as_deref()
+                    .zip(new_hash.as_deref())
+                    .is_some_and(|(bound, incoming)| ct_eq_hash(incoming, bound))
+            }
+            (Trust::Shared, Some(rec)) => rec
+                .session
+                .as_deref()
+                .zip(info.session.as_deref())
+                .is_some_and(|(old, new)| old == new),
+            _ => false,
+        };
+
+        if !same_session {
+            if trust == Trust::Credential
+                && let Some(rec) = old_record.as_ref()
+            {
+                let prev_session_hash = previous_session.map(|s| session_hash(&pepper, s));
+                let prev_secret_hash = previous_session_secret.map(|s| secret_hash(&pepper, s));
+                let session_ok = rec.session_hash.as_deref().is_none_or(|bound| {
+                    prev_session_hash
+                        .as_deref()
+                        .is_some_and(|proof| ct_eq_hash(proof, bound))
+                });
+                let secret_ok = rec.session_secret_hash.as_deref().is_none_or(|bound| {
+                    prev_secret_hash
+                        .as_deref()
+                        .is_some_and(|proof| ct_eq_hash(proof, bound))
+                });
+                if !(session_ok && secret_ok) {
+                    return Err(HelloFailure::new(
+                        ErrorCode::AddressInUse,
+                        "session replacement requires the previous session proof",
+                    ));
+                }
+            }
+            if let Some(mut old_rec) = old_record {
+                old_rec.canonical = false;
+                if let Err(err) = state.store.remember_agent(old_rec).await {
+                    tracing::error!(%err, agent = %old_id, "failed to demote superseded agent");
+                    return Err(HelloFailure::new(
+                        ErrorCode::Internal,
+                        "failed to supersede previous session",
+                    ));
+                }
+            }
+            if let Some(previous) = state.registry.evict(old_id) {
+                tracing::info!(
+                    agent = %address,
+                    old_agent = %old_id,
+                    old_connection = %previous.conn_id,
+                    "superseded live agent connection for new session"
+                );
+            }
+            replaced_old_id = Some(old_id);
+            existing_id = None;
+        }
+    }
+
     // In shared mode, if the agent reconnects with a new machine name but the
     // same harness/name (and the old identity is offline), migrate the old
     // identity to the new address so the agent keeps its id and inbox instead
@@ -313,6 +407,7 @@ async fn resolve_and_register(
     let migrated_id = if matches!(auth, AuthKind::Shared)
         && existing_id.is_none()
         && info.id.is_none()
+        && replaced_old_id.is_none()
     {
         let suffix = format!("/{}/{}", info.harness, info.name);
         let found = state
@@ -350,18 +445,7 @@ async fn resolve_and_register(
     let mut secret_binding = None;
     let mut issued_secret = None;
 
-    let trust = state
-        .auth
-        .read()
-        .map_err(|_| HelloFailure::new(ErrorCode::Internal, "auth state poisoned"))?
-        .trust;
     if trust == Trust::Credential {
-        let pepper = state
-            .auth
-            .read()
-            .map_err(|_| HelloFailure::new(ErrorCode::Internal, "auth state poisoned"))?
-            .pepper
-            .clone();
         session_binding = info
             .session
             .as_deref()
@@ -477,6 +561,14 @@ async fn resolve_and_register(
     ));
     state.registry.insert(entry.clone());
     if let AuthKind::Token(record) = auth {
+        if let Some(old_id) = replaced_old_id {
+            state.proxies.relink_token(
+                &record.hmac_sha256,
+                old_id,
+                id,
+                info.session.as_deref(),
+            );
+        }
         state
             .proxies
             .link_token(&record.hmac_sha256, id, info.session.as_deref());
@@ -607,6 +699,9 @@ struct AcceptedHello {
     protocol: u8,
     auth: AuthKind,
     requested_role: Option<Role>,
+    replace_session: bool,
+    previous_session: Option<String>,
+    previous_session_secret: Option<String>,
 }
 
 async fn accept_hello(state: &AppState, hello: Hello) -> Result<AcceptedHello, HelloFailure> {
@@ -674,6 +769,9 @@ async fn accept_hello(state: &AppState, hello: Hello) -> Result<AcceptedHello, H
         protocol: hello.protocol,
         auth,
         requested_role: hello.requested_role,
+        replace_session: hello.replace_session,
+        previous_session: hello.previous_session,
+        previous_session_secret: hello.previous_session_secret,
     })
 }
 

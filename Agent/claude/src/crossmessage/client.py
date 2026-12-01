@@ -87,14 +87,20 @@ def _session_name_from_env(env: Mapping[str, str] | None = None) -> str | None:
 
     env = os.environ if env is None else env
     pid = env.get("CLAUDE_PID")
-    if not pid:
-        return None
-    path = Path.home() / ".claude" / "sessions" / f"{pid}.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    if data.get("nameSource") != "user":
+    data: dict[str, Any] | None = None
+    if pid:
+        path = Path.home() / ".claude" / "sessions" / f"{pid}.json"
+        try:
+            parsed = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                data = parsed
+        except (OSError, json.JSONDecodeError):
+            return None
+    else:
+        from .telemetry import read_live_claude_session
+
+        data = read_live_claude_session(env)
+    if not data or data.get("nameSource") != "user":
         return None
     name = data.get("name")
     if not isinstance(name, str):
@@ -319,6 +325,12 @@ class HubClient:
         self._features: list[str] = []
         self._session_id = session or None
         self._session_secret = session_secret or ""
+        self._replace_session = False
+        self._session_epoch = 0
+        self._previous_session: str | None = None
+        self._previous_session_secret: str | None = None
+        self._reconnect_now = False
+        self._explicit_state_path = state_path is not None
         self._state_path = state_path
         if (
             self._state_path is None
@@ -424,6 +436,14 @@ class HubClient:
             secret = data.get("session_secret")
             if isinstance(secret, str):
                 self._session_secret = secret
+        previous = data.get("previous_session")
+        if isinstance(previous, str) and previous and not self._replace_session:
+            previous_secret = data.get("previous_session_secret")
+            self._replace_session = True
+            self._previous_session = previous
+            self._previous_session_secret = (
+                previous_secret if isinstance(previous_secret, str) and previous_secret else None
+            )
 
     def _apply_native_name(self) -> None:
         native = _session_name_from_env()
@@ -449,6 +469,15 @@ class HubClient:
                         "name": self.identity.name,
                         "session_id": self._session_id,
                         "session_secret": self._session_secret or None,
+                        # Pending /clear rotation proof: persisted so a restart
+                        # before the Hub accepts the replacement can still prove
+                        # ownership of the previous binding.
+                        "previous_session": (
+                            self._previous_session if self._replace_session else None
+                        ),
+                        "previous_session_secret": (
+                            self._previous_session_secret if self._replace_session else None
+                        ),
                     },
                     ensure_ascii=False,
                 ),
@@ -549,6 +578,55 @@ class HubClient:
                 "unavailable", f"hub {self.hub} is unavailable: {detail}"
             ) from exc
 
+    async def rotate_session(self, new_session_id: str) -> None:
+        """Disconnect the current agent and register a fresh agent id for a new host session.
+
+        Used when Claude Code executes ``/clear`` inside an existing MCP process:
+        the new agent inherits ``self.identity`` (keeping the existing name until
+        explicitly renamed) and asks the Hub to retire the previous canonical
+        binding into an offline history entry.
+        """
+
+        cleaned = (new_session_id or "").strip()
+        if not cleaned or cleaned == self._session_id:
+            return
+
+        if not self._replace_session:
+            self._previous_session = self._session_id
+            self._previous_session_secret = self._session_secret or None
+        self._replace_session = True
+        self._agent_id = None
+        self._session_id = cleaned
+        self._session_secret = ""
+        self._fatal_code = None
+        self._status = "idle"
+        self._backoff = self._backoff_initial
+        self._reconnect_now = True
+
+        if (
+            not self._explicit_state_path
+            and self._token
+            and self.protocol == PROTOCOL_VERSION_V2
+        ):
+            state_seed = f"{cleaned}\0{self.identity.address}"
+            self._state_path = _state_path_for(state_seed)
+        self._session_epoch += 1
+        self._save_state()
+
+        self._connected.clear()
+        ws = self._ws
+        if ws is not None:
+            try:
+                await ws.close()
+            except Exception:
+                pass
+        if not self._closing and (
+            self._supervisor_task is None or self._supervisor_task.done()
+        ):
+            self._supervisor_task = asyncio.create_task(
+                self._supervise(), name=f"crossmessage-{self.identity.name}"
+            )
+
     async def close(self) -> None:
         self._closing = True
         task = self._supervisor_task
@@ -600,6 +678,9 @@ class HubClient:
                     return
             if self._closing:
                 break
+            if self._reconnect_now:
+                self._reconnect_now = False
+                continue
             delay = min(self._backoff, self._backoff_max)
             self._backoff = min(self._backoff_max, max(self._backoff_initial, self._backoff * 2))
             try:
@@ -617,6 +698,7 @@ class HubClient:
             ping_timeout=None,
         )
         ping_task: asyncio.Task[None] | None = None
+        epoch = self._session_epoch
         try:
             self._apply_native_name()
             hello = build_hello(
@@ -631,12 +713,35 @@ class HubClient:
                 session=self._session_id,
                 session_secret=self._session_secret or None,
                 requested_role=self.requested_role,
+                replace_session=self._replace_session,
+                previous_session=self._previous_session,
+                previous_session_secret=self._previous_session_secret,
             )
             await ws.send(json.dumps(hello, ensure_ascii=False, separators=(",", ":")))
             welcome = await self._await_welcome(ws)
+            if epoch != self._session_epoch:
+                # rotate_session() ran while this handshake was in flight: the
+                # welcome belongs to the retired session. Drop it without
+                # touching the pending replacement state and reconnect at once.
+                # If it minted the retired session's first secret, keep it as
+                # the replacement proof.
+                stale_secret = welcome.get("session_secret")
+                if (
+                    self._replace_session
+                    and not self._previous_session_secret
+                    and isinstance(stale_secret, str)
+                    and stale_secret
+                ):
+                    self._previous_session_secret = stale_secret
+                    self._save_state()
+                self._reconnect_now = True
+                return
 
             agent_id = self._apply_welcome(welcome)
             self._agent_id = agent_id
+            self._replace_session = False
+            self._previous_session = None
+            self._previous_session_secret = None
             self._save_state()
             self._last_error = None
             self._last_error_frame = None

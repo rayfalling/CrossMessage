@@ -518,6 +518,9 @@ def build_hello(
     session: str | None = None,
     session_secret: str | None = None,
     requested_role: str | None = None,
+    replace_session: bool = False,
+    previous_session: str | None = None,
+    previous_session_secret: str | None = None,
 ) -> dict[str, Any]:
     """Build a protocol 2 hello (both trust policies) or a legacy v1 hello.
 
@@ -566,6 +569,12 @@ def build_hello(
     }
     if requested_role:
         frame["requested_role"] = requested_role
+    if replace_session:
+        frame["replace_session"] = True
+        if previous_session:
+            frame["previous_session"] = previous_session
+        if previous_session_secret:
+            frame["previous_session_secret"] = previous_session_secret
     return frame
 
 
