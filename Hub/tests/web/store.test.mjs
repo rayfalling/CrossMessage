@@ -2,7 +2,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-const storage = { getItem: () => null, setItem() {}, removeItem() {} };
+const savedValues = new Map();
+const storage = {
+  getItem: (key) => (savedValues.has(key) ? savedValues.get(key) : null),
+  setItem: (key, value) => { savedValues.set(key, String(value)); },
+  removeItem: (key) => { savedValues.delete(key); },
+};
 globalThis.sessionStorage = storage;
 globalThis.localStorage = storage;
 
@@ -49,4 +54,20 @@ test('current model follows model.changed without waiting for usage', () => {
   assert.equal(store.state.aggregator.model, 'new');
   store.pushEventBatch([usage(3, '<synthetic>'), usage(4, undefined)]);
   assert.equal(store.state.aggregator.model, 'new');
+});
+
+test('filters default to online-only and hide errors, and remember changes', async () => {
+  assert.equal(store.state.filters.online, true);
+  assert.equal(store.state.filters.hideErrors, true);
+
+  store.toggleFilter('hideErrors');
+  assert.equal(store.state.filters.hideErrors, false);
+  const saved = JSON.parse(storage.getItem('cm-filters'));
+  assert.equal(saved.hideErrors, false);
+  assert.equal(saved.online, true);
+
+  // A fresh store instance restores the saved selection; untouched filters keep defaults.
+  const fresh = await import('../../web/js/store.js?persist-filter-test');
+  assert.equal(fresh.store.state.filters.hideErrors, false);
+  assert.equal(fresh.store.state.filters.online, true);
 });

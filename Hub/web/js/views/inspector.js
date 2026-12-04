@@ -76,6 +76,10 @@ export function mountInspector(root) {
     setText(kvMsgs.val, fmtNum(agg.messages.length));
 
     setText(hErrors, t('inspectorErrors'));
+    const hideErrors = store.state.filters.hideErrors;
+    secErrors.classList.toggle('hidden', hideErrors);
+    if (hideErrors) return;
+
     const recentErrs = agg.errors.slice(-6).reverse();
     errEmpty.classList.toggle('hidden', recentErrs.length > 0);
     setText(errEmpty, t('noErrors'));
@@ -99,6 +103,7 @@ export function mountInspector(root) {
   const u2 = store.subscribe('snapshot', renderMeta);
   const u3 = store.subscribe('events', renderStats);
   const u4 = onLangChange(() => { renderMeta(); renderStats(); });
+  const u5 = store.subscribe('filter', renderStats);
 
-  return () => { u1(); u2(); u3(); u4(); };
+  return () => { u1(); u2(); u3(); u4(); u5(); };
 }

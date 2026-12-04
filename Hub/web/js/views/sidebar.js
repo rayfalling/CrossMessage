@@ -4,6 +4,7 @@ import { store } from '../store.js';
 import { deleteAgent, deleteLaunch } from '../api.js';
 
 const FILTER_DEFS = [
+  ['hideErrors', 'filterHideErrors'],
   ['online', 'filterOnline'],
   ['waiting', 'filterWaiting'],
   ['errors', 'filterErrors'],
@@ -216,7 +217,7 @@ export function mountSidebar(root, { onRefresh } = {}) {
     } else {
       r.monBadge.classList.add('hidden');
     }
-    if (agent.error_count > 0) {
+    if (agent.error_count > 0 && !store.state.filters.hideErrors) {
       r.err.classList.remove('hidden');
       setText(r.err, `✕${agent.error_count}`);
     } else {

@@ -384,6 +384,31 @@ function refreshCounts(agg) {
 
 // ── Store ──────────────────────────────────────────────────────────────
 
+/** Agent filters shown in the sidebar. Errors are hidden by default. */
+const FILTER_DEFAULTS = {
+  hideErrors: true,
+  online: true,
+  waiting: false,
+  errors: false,
+  subagents: false,
+  active: false,
+};
+
+function loadFilters() {
+  const out = { ...FILTER_DEFAULTS };
+  try {
+    const saved = JSON.parse(localStorage.getItem('cm-filters') || 'null');
+    if (saved && typeof saved === 'object') {
+      for (const key of Object.keys(FILTER_DEFAULTS)) {
+        if (typeof saved[key] === 'boolean') out[key] = saved[key];
+      }
+    }
+  } catch {
+    // Corrupt or unavailable storage: fall back to defaults.
+  }
+  return out;
+}
+
 class Store {
   constructor() {
     this.state = {
@@ -407,7 +432,7 @@ class Store {
       selectedLaunchId: null,
       activeTab: 'Timeline',
       search: '',
-      filters: { online: false, waiting: false, errors: false, subagents: false, active: false },
+      filters: loadFilters(),
       collapsedGroups: new Set(),
       aggregator: createAggregator(),
     };
@@ -513,7 +538,16 @@ class Store {
 
   toggleFilter(key) {
     this.state.filters[key] = !this.state.filters[key];
+    this._saveFilters();
     this.emit('filter', key);
+  }
+
+  _saveFilters() {
+    try {
+      localStorage.setItem('cm-filters', JSON.stringify(this.state.filters));
+    } catch {
+      // Persistence is best-effort; the in-memory value still applies.
+    }
   }
 
   toggleGroup(groupKey) {
