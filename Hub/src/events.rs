@@ -64,13 +64,15 @@ pub struct AgentEvent {
 struct Bucket {
     ring: VecDeque<AgentEvent>,
     next_seq: u64,
+    /// Ids of cleared events, so a replaying adapter cannot bring them back.
+    cleared_ids: VecDeque<Uuid>,
     tx: broadcast::Sender<AgentEvent>,
 }
 
 impl Bucket {
     fn new() -> Self {
         let (tx, _) = broadcast::channel(BROADCAST_CAP);
-        Self { ring: VecDeque::new(), next_seq: 1, tx }
+        Self { ring: VecDeque::new(), next_seq: 1, cleared_ids: VecDeque::new(), tx }
     }
 
     fn push(&mut self, mut event: AgentEvent) -> AgentEvent {
@@ -108,6 +110,16 @@ impl EventStore {
     ) -> Arc<Self> {
         let es = Arc::new(Self { buckets: DashMap::new(), store: Some(Arc::clone(&store)) });
         for &agent_id in agent_ids {
+            match store.event_clear_marker(agent_id).await {
+                Ok(Some((cleared_seq, cleared_ids))) => {
+                    let mut bucket = Bucket::new();
+                    bucket.next_seq = cleared_seq + 1;
+                    bucket.cleared_ids = cleared_ids.into();
+                    es.buckets.insert(agent_id, std::sync::Mutex::new(bucket));
+                }
+                Ok(None) => {}
+                Err(err) => tracing::warn!(%err, %agent_id, "event clear marker load failed"),
+            }
             match store.events_since(agent_id, 0, MAX_EVENTS).await {
                 Ok(events) if !events.is_empty() => {
                     let binding = es
@@ -158,7 +170,8 @@ impl EventStore {
     }
 
     /// Push an event with an optional client-supplied `event_id` for deduplication.
-    /// Returns `None` if an event with the same `event_id` is already in the ring buffer.
+    /// Returns `None` if an event with the same `event_id` is already in the ring buffer
+    /// or was cleared.
     pub fn push_with_id(
         &self,
         agent_id: Uuid,
@@ -186,7 +199,10 @@ impl EventStore {
             .or_insert_with(|| std::sync::Mutex::new(Bucket::new()));
         let pushed = {
             let mut bucket = binding.lock().unwrap();
-            if event_id.is_some() && bucket.ring.iter().any(|e| e.event_id == eid) {
+            if event_id.is_some()
+                && (bucket.ring.iter().any(|e| e.event_id == eid)
+                    || bucket.cleared_ids.contains(&eid))
+            {
                 return None;
             }
             bucket.push(event)
@@ -203,10 +219,24 @@ impl EventStore {
         Some(pushed)
     }
 
-    pub fn clear(&self, agent_id: Uuid) {
-        if let Some(entry) = self.buckets.get(&agent_id) {
-            let mut bucket = entry.lock().unwrap();
-            bucket.ring.clear();
+    /// Remove all current events of an agent from memory and disk.
+    /// Returns the number of persisted events removed.
+    pub async fn clear(&self, agent_id: Uuid) -> anyhow::Result<usize> {
+        let (cleared_seq, cleared_ids) = {
+            let binding = self
+                .buckets
+                .entry(agent_id)
+                .or_insert_with(|| std::sync::Mutex::new(Bucket::new()));
+            let mut guard = binding.lock().unwrap();
+            let bucket = &mut *guard;
+            bucket.cleared_ids.extend(bucket.ring.drain(..).map(|e| e.event_id));
+            let excess = bucket.cleared_ids.len().saturating_sub(MAX_EVENTS);
+            bucket.cleared_ids.drain(..excess);
+            (bucket.next_seq - 1, Vec::from(bucket.cleared_ids.clone()))
+        };
+        match &self.store {
+            Some(store) => store.clear_events(agent_id, cleared_seq, cleared_ids).await,
+            None => Ok(0),
         }
     }
 

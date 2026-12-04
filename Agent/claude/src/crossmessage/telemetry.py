@@ -379,6 +379,7 @@ class TranscriptTailer:
         self._last_turn_start_ms: int | None = None
         self._last_activity_ts_ms: int = 0
         self._last_stop_reason: str | None = None
+        self._model: str | None = None
         self._turn_reply_parts: list[str] = []
 
     def desired_status(self, now: float | None = None) -> str:
@@ -1012,6 +1013,19 @@ class TranscriptTailer:
             stop_reason = msg.get("stop_reason")
             if isinstance(stop_reason, str) and stop_reason:
                 self._last_stop_reason = stop_reason
+
+            # "<synthetic>" marks messages Claude Code generated locally.
+            model = msg.get("model")
+            if isinstance(model, str) and model not in ("", "<synthetic>", self._model):
+                if self._model is not None:
+                    out.append({
+                        "event_id": _deterministic_event_id(rec_uuid or msg_id, "model.changed"),
+                        "kind": "model.changed",
+                        "source": "claude",
+                        "ts": ts,
+                        "data": {"from": self._model, "to": model, "source": "claude"},
+                    })
+                self._model = model
 
             usage = msg.get("usage")
             if isinstance(usage, Mapping) and msg_id and msg_id not in self._seen_usage_msg_ids:

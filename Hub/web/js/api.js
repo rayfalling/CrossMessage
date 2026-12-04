@@ -124,6 +124,12 @@ class AgentEventStream {
     store.setSseState('idle');
   }
 
+  /** Drop buffered events and re-read the Hub ring after it was cleared. */
+  restart(agentId) {
+    this.disconnect();
+    this.connect(agentId);
+  }
+
   _open(afterSeq) {
     const agentId = this._agentId;
     if (!agentId || !store.state.token) return;

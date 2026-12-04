@@ -29,6 +29,7 @@ export function createAggregator() {
     messages: [],     // [{ key, seq, ts, direction, msgId, peer, room, delivery, msgKind, text, file, acked, offline, truncated }]
     msgById: new Map(),
     usage: [],        // [{ turn, input, output, cacheRead, cacheWrite, model, contextWindow, ts }]
+    model: null,      // current model, from usage.reported or model.changed
     subagents: [],    // [{ key, childSession, parentSession, agentType, depth, status, startedAt, completedAt, durationMs }]
     subById: new Map(),
     tasks: [],        // [{ key, taskId, kind, status, detail, startedAt, completedAt, durationMs }]
@@ -272,8 +273,11 @@ function ingestOne(agg, ev) {
       ts: ev.ts,
     };
     agg.usage.push(entry);
+    setModel(agg, d.model);
     const curTurn = agg.turns[agg.turns.length - 1];
     if (curTurn && !curTurn.usage) curTurn.usage = entry;
+  } else if (kind === 'model.changed') {
+    setModel(agg, d.to);
   } else if (kind === 'subagent.started') {
     const cid = d.child_session || d.agent_id || `sub-${ev.seq}`;
     const item = {
@@ -339,6 +343,11 @@ function ingestOne(agg, ev) {
   }
 
   return true;
+}
+
+function setModel(agg, model) {
+  // Claude Code labels locally generated messages "<synthetic>".
+  if (model && model !== 'unknown' && model !== '<synthetic>') agg.model = model;
 }
 
 function pushError(agg, ev) {

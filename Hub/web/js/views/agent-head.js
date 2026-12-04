@@ -1,7 +1,7 @@
 import { h, setText, setClass } from '../dom.js';
 import { t, onLangChange } from '../i18n.js';
 import { store } from '../store.js';
-import { stopLaunch, wakeAgent, clearAgentEvents, deleteAgent } from '../api.js';
+import { stopLaunch, wakeAgent, clearAgentEvents, deleteAgent, eventStream } from '../api.js';
 
 export function mountAgentHead(root, { onRefresh }) {
   const emptyMsg = h('div', { class: 'empty-state', style: { padding: '4px 0' }, text: t('selectAgent') });
@@ -48,7 +48,11 @@ export function mountAgentHead(root, { onRefresh }) {
       if (!confirm(t('clearConfirm', { name: agent.name }))) return;
       try {
         await clearAgentEvents(agent.id);
-        store.clearEvents();
+        // The selection may have changed while the request was running.
+        if (store.state.selectedAgentId === agent.id) {
+          eventStream.restart(agent.id);
+          store.clearEvents();
+        }
         onRefresh();
       } catch (e) {
         alert(t('clearFailed') + e.message);

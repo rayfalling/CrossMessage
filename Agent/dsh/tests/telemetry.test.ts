@@ -253,3 +253,23 @@ test("plugin runtime wires sessionEvent and agentError to telemetry transport", 
   assert.ok(statuses.includes("busy"));
   assert.equal(statuses.at(-1), "idle");
 });
+
+test("DshTelemetryTracker reports a model switch seen first in request/context", () => {
+  const tracker = new DshTelemetryTracker();
+  const send = (seq: number, type: string, data: Record<string, unknown>) =>
+    tracker.onSessionEvent("dsh-switch", { seq, time: 1000 + seq, type, data }).events;
+  const header = (model: string, reason: string) => ({ reason, header: { config: { model } } });
+
+  assert.deepEqual(send(1, "request/header", header("model-a", "initial")), []);
+  const changed = send(2, "request/context", { model: "model-b" });
+  assert.deepEqual(changed.map((e) => [e.kind, e.data]), [
+    ["model.changed", { from: "model-a", to: "model-b", source: "dsh" }],
+  ]);
+  // The header repeating the same switch must not report it twice.
+  assert.deepEqual(send(3, "request/header", header("model-b", "change")), []);
+
+  const usage = (seq: number, extra: Record<string, unknown>) =>
+    send(seq, "assistant/message", { usage: { inputTokens: 1 }, ...extra })[0].data.model;
+  assert.equal(usage(4, {}), "model-b");
+  assert.equal(usage(5, { model: "model-c" }), "model-c");
+});

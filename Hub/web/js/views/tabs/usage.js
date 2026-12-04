@@ -91,7 +91,7 @@ export const usageTab = {
 
     function render(agg) {
       const list = agg.usage;
-      const hasData = list.length > 0;
+      const hasData = list.length > 0 || Boolean(agg.model);
       emptyEl.classList.toggle('hidden', hasData);
       content.classList.toggle('hidden', !hasData);
       setText(emptyEl, t('emptyUsage'));
@@ -105,7 +105,7 @@ export const usageTab = {
       }
       const denom = input + cacheRead;
       const hitRate = denom > 0 ? (cacheRead / denom) * 100 : null;
-      const model = list[list.length - 1].model || '—';
+      const model = agg.model || '—';
 
       setText(cModel.val, model);
       setText(cTurns.val, String(list.length));

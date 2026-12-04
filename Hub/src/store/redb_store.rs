@@ -35,8 +35,10 @@ const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const SEND_RESULTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("send_results");
 /// Agent telemetry events. Key: agent_id (16 bytes) + seq (8 bytes BE).
 const EVENTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("events");
+/// Last event clear per agent. Key: agent_id. Value: JSON (cleared seq, cleared event ids).
+const EVENT_CLEARS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("event_clears");
 
-const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 10] = [
+const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 11] = [
     AGENTS,
     INBOX,
     INBOX_BY_ID,
@@ -47,6 +49,7 @@ const ALL_TABLES: [TableDefinition<'static, &'static [u8], &'static [u8]>; 10] =
     META,
     SEND_RESULTS,
     EVENTS,
+    EVENT_CLEARS,
 ];
 
 /// One-time marker for building the `agent_rooms` index from legacy cursors.
@@ -236,6 +239,9 @@ pub struct Store {
     root: PathBuf,
     counters: Counters,
     writes: Arc<Mutex<()>>,
+    /// Highest event seq cleared by this process, per agent. Event writes are
+    /// spawned, so one may still be queued when its event is cleared.
+    cleared_seqs: Arc<DashMap<Uuid, u64>>,
 }
 
 impl Store {
@@ -467,6 +473,7 @@ impl Store {
             root: root.to_path_buf(),
             counters: Counters::new(),
             writes: Arc::new(Mutex::new(())),
+            cleared_seqs: Arc::new(DashMap::new()),
         };
         store.load_counters()?;
         Ok(store)
@@ -1726,8 +1733,13 @@ impl Store {
         };
         let db = Arc::clone(&self.db);
         let writes = Arc::clone(&self.writes);
+        let cleared_seqs = Arc::clone(&self.cleared_seqs);
+        let (agent_id, seq) = (event.agent_id, event.seq);
         match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
             let _guard = writes.lock().unwrap_or_else(|e| e.into_inner());
+            if cleared_seqs.get(&agent_id).is_some_and(|cleared| seq <= *cleared) {
+                return Ok(());
+            }
             let tx = db.begin_write()?;
             {
                 let mut table = tx.open_table(EVENTS).map_err(anyhow::Error::from)?;
@@ -1744,7 +1756,8 @@ impl Store {
         }
     }
 
-    /// Return persisted events for `agent_id` with seq > `after`, up to `limit`.
+    /// Return the most recent `limit` persisted events for `agent_id` with
+    /// seq > `after`, in ascending order.
     pub async fn events_since(
         &self,
         agent_id: Uuid,
@@ -1758,7 +1771,7 @@ impl Store {
             let tx = db.begin_read()?;
             let table = tx.open_table(EVENTS).map_err(anyhow::Error::from)?;
             let mut out = Vec::new();
-            for entry in table.range(start.as_slice()..=end.as_slice())? {
+            for entry in table.range(start.as_slice()..=end.as_slice())?.rev() {
                 let (_, v) = entry?;
                 if let Ok(ev) = serde_json::from_slice::<crate::events::AgentEvent>(v.value()) {
                     out.push(ev);
@@ -1767,7 +1780,67 @@ impl Store {
                     }
                 }
             }
+            out.reverse();
             Ok(out)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
+    }
+
+    /// Delete the persisted events of `agent_id` up to `cleared_seq` and record
+    /// the clear marker. Returns number of deleted entries.
+    pub async fn clear_events(
+        &self,
+        agent_id: Uuid,
+        cleared_seq: u64,
+        cleared_ids: Vec<Uuid>,
+    ) -> anyhow::Result<usize> {
+        let marker = serde_json::to_vec(&(cleared_seq, cleared_ids))?;
+        // Margin for events that arrive while the clear is running.
+        let leftover_before = now_ms() - 1_000;
+        let db = Arc::clone(&self.db);
+        let writes = Arc::clone(&self.writes);
+        let cleared_seqs = Arc::clone(&self.cleared_seqs);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
+            let _guard = writes.lock().unwrap_or_else(|e| e.into_inner());
+            let tx = db.begin_write()?;
+            let mut count = 0;
+            {
+                let mut table = tx.open_table(EVENTS).map_err(anyhow::Error::from)?;
+                let start = event_key(agent_id, 0);
+                let end = event_key(agent_id, u64::MAX);
+                let last_cleared = event_key(agent_id, cleared_seq);
+                // Rows above `cleared_seq` are newer than the clear, unless they
+                // are leftovers of an agent whose ring was never warmed up.
+                table.retain_in(start.as_slice()..=end.as_slice(), |key, value| {
+                    let keep = key > last_cleared.as_slice()
+                        && serde_json::from_slice::<crate::events::AgentEvent>(value)
+                            .is_ok_and(|ev| ev.received_at >= leftover_before);
+                    count += usize::from(!keep);
+                    keep
+                })?;
+                let mut clears = tx.open_table(EVENT_CLEARS).map_err(anyhow::Error::from)?;
+                clears.insert(agent_bytes(agent_id).as_slice(), marker.as_slice())?;
+            }
+            tx.commit()?;
+            cleared_seqs.insert(agent_id, cleared_seq);
+            Ok(count)
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?
+    }
+
+    /// Return the cleared seq and cleared event ids of the last event clear.
+    pub async fn event_clear_marker(
+        &self,
+        agent_id: Uuid,
+    ) -> anyhow::Result<Option<(u64, Vec<Uuid>)>> {
+        let db = Arc::clone(&self.db);
+        tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(u64, Vec<Uuid>)>> {
+            let tx = db.begin_read()?;
+            let table = tx.open_table(EVENT_CLEARS).map_err(anyhow::Error::from)?;
+            let marker = table.get(agent_bytes(agent_id).as_slice())?;
+            Ok(marker.map(|v| serde_json::from_slice(v.value())).transpose()?)
         })
         .await
         .map_err(|e| anyhow::anyhow!("spawn_blocking: {e}"))?

@@ -21,6 +21,7 @@ const modalRoot = document.getElementById('modal-root');
 
 let pollTimer = 0;
 let polling = false;
+let pollAgain = false;
 let unmountConsole = null;
 
 const palette = createCommandPalette(modalRoot, { tabs: TABS });
@@ -54,7 +55,9 @@ store.subscribe('refresh', () => {
   schedulePollTimer();
 });
 
-async function poll() {
+async function poll(force = false) {
+  // A snapshot already in flight may predate the action being refreshed.
+  if (polling && force === true) pollAgain = true;
   if (polling || !store.state.token) return;
   polling = true;
   try {
@@ -74,6 +77,7 @@ async function poll() {
     }
   } finally {
     polling = false;
+    if (pollAgain) { pollAgain = false; poll(); }
   }
 }
 
@@ -145,7 +149,7 @@ function mountConsoleView() {
 
   const cleanups = [
     mountSidebar(sidebarEl, { onRefresh: () => poll() }),
-    mountAgentHead(agentHeadEl, { onRefresh: () => poll() }),
+    mountAgentHead(agentHeadEl, { onRefresh: () => poll(true) }),
     mountQuestionBanner(questionBannerEl),
     mountTabSystem(tabsEl, viewEl),
     mountInputPanel(inputPanelEl),

@@ -468,8 +468,7 @@ pub async fn clear_agent_events(
     if let Err(err) = require_leader(&state, &headers).await {
         return error_response(&err);
     }
-    state.events.clear(agent_id);
-    match state.store.prune_events(agent_id, i64::MAX).await {
+    match state.events.clear(agent_id).await {
         Ok(removed) => Json(serde_json::json!({
             "agent_id": agent_id,
             "removed": removed,
@@ -518,8 +517,7 @@ pub async fn delete_agent(
     }
     state.proxies.remove_launches_for_agent(agent_id);
     state.identities.remove_if(&address, |_, id| *id == agent_id);
-    state.events.clear(agent_id);
-    let removed_events = match state.store.prune_events(agent_id, i64::MAX).await {
+    let removed_events = match state.events.clear(agent_id).await {
         Ok(removed) => removed,
         Err(err) => {
             tracing::warn!(%err, "failed to purge events for deleted agent");

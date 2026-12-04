@@ -600,3 +600,146 @@ async fn delete_agent_purges_telemetry_events() {
         "connect event plus telemetry should be purged, got {body}"
     );
 }
+
+// ── Clearing must be final ────────────────────────────────────────────
+
+async fn post_failures(addr: std::net::SocketAddr, agent_id: Uuid, ids: &[Uuid]) -> u64 {
+    let events: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            serde_json::json!({
+                "event_id": id,
+                "kind": "tool.failed",
+                "data": {"tool": "Bash", "call_id": id, "ok": false, "error": "boom"}
+            })
+        })
+        .collect();
+    let body: serde_json::Value = reqwest::Client::new()
+        .post(format!("http://{addr}/api/agents/telemetry"))
+        .bearer_auth(TOKEN)
+        .json(&serde_json::json!({"agent_id": agent_id, "events": events}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["count"].as_u64().unwrap()
+}
+
+async fn clear_events(addr: std::net::SocketAddr, agent_id: Uuid) {
+    let res = reqwest::Client::new()
+        .delete(format!("http://{addr}/api/agents/{agent_id}/events"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+}
+
+async fn error_count(addr: std::net::SocketAddr, agent_id: Uuid) -> u64 {
+    let snap: serde_json::Value = reqwest::Client::new()
+        .get(format!("http://{addr}/api/ui/snapshot"))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    snap["agents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == agent_id.to_string())
+        .expect("agent in snapshot")["error_count"]
+        .as_u64()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn cleared_tool_failures_are_not_revived_by_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = common::RestartableHub::start(dir.path()).await.unwrap();
+    let (agent, _) = common::connect_to(hub.addr, TOKEN, "box", "claude-code", "replay", &["json"])
+        .await
+        .unwrap();
+    let agent_id = agent.id;
+    let first = [Uuid::now_v7(), Uuid::now_v7()];
+    let second = [Uuid::now_v7()];
+
+    assert_eq!(post_failures(hub.addr, agent_id, &first).await, 2);
+    assert_eq!(error_count(hub.addr, agent_id).await, 2);
+    clear_events(hub.addr, agent_id).await;
+    assert_eq!(post_failures(hub.addr, agent_id, &first).await, 0);
+
+    // A new failure is still reported, and a second clear keeps the first one.
+    assert_eq!(post_failures(hub.addr, agent_id, &second).await, 1);
+    clear_events(hub.addr, agent_id).await;
+    clear_events(hub.addr, agent_id).await;
+    assert_eq!(post_failures(hub.addr, agent_id, &first).await, 0);
+    assert_eq!(post_failures(hub.addr, agent_id, &second).await, 0);
+    assert_eq!(error_count(hub.addr, agent_id).await, 0);
+
+    agent.close().await.unwrap();
+    common::wait_offline_at(hub.addr, TOKEN, agent_id).await;
+    hub.stop().await;
+
+    // The adapter can also replay after a Hub restart.
+    let hub = common::RestartableHub::start_with_retry(dir.path()).await.unwrap();
+    assert_eq!(post_failures(hub.addr, agent_id, &first).await, 0);
+    assert_eq!(post_failures(hub.addr, agent_id, &second).await, 0);
+    assert_eq!(error_count(hub.addr, agent_id).await, 0);
+    hub.stop().await;
+}
+
+#[tokio::test]
+async fn event_write_finishing_after_clear_is_discarded() {
+    use crossmessage_hub::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let agent_id = Uuid::now_v7();
+    let store = std::sync::Arc::new(Store::open(dir.path().to_path_buf()).await.unwrap());
+    let events = EventStore::with_store(std::sync::Arc::clone(&store));
+
+    let cleared = events.push(agent_id, "tool.failed", "test", serde_json::json!({}));
+    events.clear(agent_id).await.unwrap();
+    store.append_event(&cleared).await;
+    assert!(store.events_since(agent_id, 0, 100).await.unwrap().is_empty());
+
+    let fresh = events.push(agent_id, "tool.failed", "test", serde_json::json!({}));
+    store.append_event(&fresh).await;
+    assert_eq!(store.events_since(agent_id, 0, 100).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn warmup_loads_the_newest_events() {
+    use crossmessage_hub::events::AgentEvent;
+    use crossmessage_hub::store::Store;
+    let dir = tempfile::tempdir().unwrap();
+    let agent_id = Uuid::now_v7();
+    let store = std::sync::Arc::new(Store::open(dir.path().to_path_buf()).await.unwrap());
+    let total = MAX_EVENTS as u64 + 1;
+    for seq in 1..=total {
+        let model = if seq == total { "new-model" } else { "old-model" };
+        store
+            .append_event(&AgentEvent {
+                event_id: Uuid::now_v7(),
+                seq,
+                ts: seq as i64,
+                received_at: seq as i64,
+                agent_id,
+                kind: "usage.reported".to_string(),
+                source: "test".to_string(),
+                data: serde_json::json!({"model": model}),
+            })
+            .await;
+    }
+
+    let events = EventStore::with_store_and_warmup(store, &[agent_id]).await;
+    let ring = events.since(agent_id, 0);
+    assert_eq!(ring.len(), MAX_EVENTS);
+    assert_eq!(ring[0].seq, 2);
+    assert_eq!(ring.last().unwrap().data["model"], "new-model");
+    // New events must not overwrite persisted ones.
+    assert_eq!(events.push(agent_id, "x", "test", serde_json::json!({})).seq, total + 1);
+}

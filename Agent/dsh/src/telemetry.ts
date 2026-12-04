@@ -209,27 +209,27 @@ export class DshTelemetryTracker {
     const makeId = (kind: string, sub = ""): string =>
       deterministicEventId(`cm-dsh:${sessionId}:${seq >= 0 ? seq : ts}:${kind}:${sub}`);
 
+    // Either request event can be the first to carry a switched model.
+    const noteModel = (model: unknown): void => {
+      if (typeof model !== "string" || !model || model === st.model) return;
+      if (st.model) {
+        events.push({
+          event_id: makeId("model.changed"),
+          kind: "model.changed",
+          source: "dsh",
+          ts,
+          data: { from: st.model, to: model, source: "dsh" },
+        });
+      }
+      st.model = model;
+    };
+
     switch (event.type) {
       case "request/header": {
         const header = asObj(data.header);
         const cfg = asObj(header?.config);
-        const prevModel = st.model;
-        if (typeof cfg?.model === "string" && cfg.model) st.model = cfg.model;
+        noteModel(cfg?.model);
         if (typeof cfg?.provider === "string" && cfg.provider) st.provider = cfg.provider;
-        if (
-          prevModel &&
-          st.model &&
-          prevModel !== st.model &&
-          (data.reason === "change" || data.reason === "resume")
-        ) {
-          events.push({
-            event_id: makeId("model.changed"),
-            kind: "model.changed",
-            source: "dsh",
-            ts,
-            data: { from: prevModel, to: st.model, source: "dsh" },
-          });
-        }
         break;
       }
 
@@ -237,7 +237,7 @@ export class DshTelemetryTracker {
         if (typeof data.contextWindow === "number" && Number.isFinite(data.contextWindow)) {
           st.contextWindow = data.contextWindow;
         }
-        if (typeof data.model === "string" && data.model) st.model = data.model;
+        noteModel(data.model);
         if (typeof data.provider === "string" && data.provider) st.provider = data.provider;
         break;
       }
@@ -361,7 +361,7 @@ export class DshTelemetryTracker {
           if (input !== null || output !== null || cacheRead !== null || cacheWrite !== null) {
             const uData: Record<string, unknown> = {
               turn: turnNum,
-              model: st.model ?? (typeof data.model === "string" ? data.model : "unknown"),
+              model: (typeof data.model === "string" && data.model) || st.model || "unknown",
               input_tokens: input ?? 0,
               output_tokens: output ?? 0,
               cache_read_tokens: cacheRead ?? 0,

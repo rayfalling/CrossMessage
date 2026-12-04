@@ -462,3 +462,25 @@ async def test_stale_welcome_after_rotation_keeps_replace_state(
     assert client._previous_session == "sess-old"
     assert client._previous_session_secret == "cms_old"
     assert client._reconnect_now is True
+
+
+def test_model_switch_emits_model_changed(tmp_path: Path) -> None:
+    path = tmp_path / "session.jsonl"
+    models = ["claude-old", "claude-old", "<synthetic>", "claude-new", "claude-new"]
+    path.write_text(
+        "".join(
+            json.dumps({
+                "type": "assistant",
+                "uuid": f"u{i}",
+                "message": {"id": f"m{i}", "model": model, "content": [], "usage": {"input_tokens": 1}},
+            }) + "\n"
+            for i, model in enumerate(models)
+        ),
+        encoding="utf-8",
+    )
+
+    events = TranscriptTailer(path).poll()
+
+    changes = [e["data"] for e in events if e["kind"] == "model.changed"]
+    assert changes == [{"from": "claude-old", "to": "claude-new", "source": "claude"}]
+    assert [e["data"]["model"] for e in events if e["kind"] == "usage.reported"] == models
